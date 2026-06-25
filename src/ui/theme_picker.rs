@@ -89,3 +89,19 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     .style(bg);
     frame.render_widget(Paragraph::new(footer).style(bg), footer_area);
 }
+
+pub fn hit_index(area: Rect, x: u16, y: u16) -> Option<usize> {
+    let inner = Rect {
+        x: area.x.saturating_add(1),
+        y: area.y.saturating_add(1),
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    let [list_area, _footer_area] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    if !crate::ui::contains(list_area, x, y) {
+        return None;
+    }
+    let idx = usize::from(y.saturating_sub(list_area.y));
+    (idx < theme::all().len()).then_some(idx)
+}

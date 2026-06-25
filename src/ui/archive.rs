@@ -119,3 +119,51 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         .scroll((scroll, 0));
     frame.render_widget(para, body_area);
 }
+
+pub fn hit_cursor(area: Rect, app: &App, x: u16, y: u16) -> Option<usize> {
+    let body_area = body_area(area);
+    if !super::contains(body_area, x, y) {
+        return None;
+    }
+    let scroll = usize::from(app.view_scroll[View::Archive.idx()].get());
+    let line = usize::from(y.saturating_sub(body_area.y)).saturating_add(scroll);
+    task_line_map(app).get(line).copied().flatten()
+}
+
+pub fn body_area(area: Rect) -> Rect {
+    let [_header_area, _spacer, body_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .areas(area);
+    body_area
+}
+
+fn task_line_map(app: &App) -> Vec<Option<usize>> {
+    let visible = app.visible_indices();
+    let groups = app.visible_groups();
+    if visible.is_empty() {
+        return vec![None];
+    }
+
+    let blank = super::density_blank_lines(app.prefs.density);
+    let mut out: Vec<Option<usize>> = Vec::new();
+    let mut last_date: Option<&str> = None;
+
+    for (i, gk) in groups.iter().enumerate() {
+        let date = match gk {
+            GroupKey::ArchiveDate(d) => d.as_str(),
+            _ => continue,
+        };
+        if last_date != Some(date) {
+            if !out.is_empty() {
+                out.extend(std::iter::repeat_n(None, blank));
+            }
+            out.push(None);
+            last_date = Some(date);
+        }
+        out.push(Some(i));
+    }
+    out
+}

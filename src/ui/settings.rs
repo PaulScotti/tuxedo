@@ -7,6 +7,20 @@ use ratatui::widgets::Paragraph;
 use crate::app::App;
 use crate::ui::header;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsHit {
+    Theme,
+    Density,
+    LineNumbers,
+    StatusBar,
+    FilterSidebar,
+    DetailSidebar,
+    ShowDone,
+    ShowFuture,
+    DefaultSort,
+    Help,
+}
+
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme();
     super::fill_bg(frame, area, Style::default().bg(theme.bg));
@@ -120,4 +134,29 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 
     let para = Paragraph::new(lines).style(Style::default().bg(theme.bg).fg(theme.fg));
     frame.render_widget(para, body_area);
+}
+
+pub fn hit_test(area: Rect, x: u16, y: u16) -> Option<SettingsHit> {
+    let [_header_area, _sp, body_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .areas(area);
+    if !super::contains(body_area, x, y) {
+        return None;
+    }
+    match y.saturating_sub(body_area.y) {
+        5 => Some(SettingsHit::Theme),
+        6 => Some(SettingsHit::Density),
+        7 => Some(SettingsHit::LineNumbers),
+        8 => Some(SettingsHit::StatusBar),
+        9 => Some(SettingsHit::FilterSidebar),
+        10 => Some(SettingsHit::DetailSidebar),
+        11 => Some(SettingsHit::ShowDone),
+        12 => Some(SettingsHit::ShowFuture),
+        15 => Some(SettingsHit::DefaultSort),
+        18 => Some(SettingsHit::Help),
+        _ => None,
+    }
 }

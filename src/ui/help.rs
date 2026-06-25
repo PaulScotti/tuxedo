@@ -29,6 +29,8 @@ const EDITING: Section = (
         ("r", "reschedule task"),
         ("x", "toggle complete"),
         ("dd", "delete task"),
+        ("1-9", "set numeric priority"),
+        ("W", "set waiting priority"),
         ("p", "cycle priority A→B→C→·"),
         ("c", "add/remove context"),
         ("+", "add project"),
@@ -63,6 +65,7 @@ const SYSTEM: Section = (
     &[
         (": / Ctrl-P", "command palette"),
         ("s", "share capture QR"),
+        ("C", "sync Google Calendar"),
         ("? / ,", "help / settings"),
         ("q", "quit"),
     ],
@@ -71,13 +74,13 @@ const SYSTEM: Section = (
 const FORMAT: Section = (
     "FORMAT",
     &[
-        ("(A)", "priority A-Z"),
+        ("(1) / (A)", "priority 1-9 / A-Z"),
         ("YYYY-MM-DD", "creation / done date"),
         ("+project", "project tag(s)"),
         ("@context", "context tag(s)"),
         ("due:YYYY-MM-DD", "due date"),
-        ("rec:Nu", "recur (u in d/w/m/y/b)"),
-        ("rec:+Nu", "strict: anchor on due:"),
+        ("l:30m / l:1h", "task length"),
+        ("rec:[+]Nu", "recur; + anchors due"),
         ("x DATE BODY", "completed task prefix"),
     ],
 );

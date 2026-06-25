@@ -12,6 +12,8 @@ use crate::core::{
 };
 use crate::nl;
 
+const DEFAULT_NEW_TASK_CONTEXT: &str = "@Paul";
+
 impl App {
     pub fn toggle_complete(&mut self, abs: usize) {
         match self.store.toggle_complete(abs) {
@@ -35,6 +37,15 @@ impl App {
 
     pub fn cycle_priority(&mut self, abs: usize) {
         match self.store.cycle_priority(abs) {
+            PriorityOutcome::Changed { abs, .. } => self.after_mutation(abs),
+            PriorityOutcome::Aborted(r) => self.handle_reconcile_abort(r),
+            PriorityOutcome::OutOfRange => {}
+            PriorityOutcome::Error(e) => self.flash(format!("priority failed: {e}")),
+        }
+    }
+
+    pub fn set_priority(&mut self, abs: usize, priority: char) {
+        match self.store.set_priority_at(abs, Some(priority)) {
             PriorityOutcome::Changed { abs, .. } => self.after_mutation(abs),
             PriorityOutcome::Aborted(r) => self.handle_reconcile_abort(r),
             PriorityOutcome::OutOfRange => {}
@@ -69,7 +80,7 @@ impl App {
             && let Ok(today) = chrono::NaiveDate::parse_from_str(self.store.today(), "%Y-%m-%d")
             && let Some(parsed) = nl::try_parse(&text, today)
         {
-            let canonical = nl::format_as_todo_txt(&parsed);
+            let canonical = with_default_context(nl::format_as_todo_txt(&parsed));
             if canonical != text {
                 let body_was_filled = !parsed.body.trim().is_empty();
                 self.draft_set(canonical);
@@ -82,6 +93,7 @@ impl App {
             }
         }
 
+        let text = with_default_context(text);
         match self.store.add_finalized(&text) {
             CoreAdd::Added { abs } => {
                 self.flash("added");
@@ -218,6 +230,19 @@ impl App {
     }
 }
 
+fn with_default_context(text: String) -> String {
+    if has_context_token(&text) {
+        text
+    } else {
+        format!("{text} {DEFAULT_NEW_TASK_CONTEXT}")
+    }
+}
+
+fn has_context_token(text: &str) -> bool {
+    text.split_whitespace()
+        .any(|tok| tok.strip_prefix('@').is_some_and(|ctx| !ctx.is_empty()))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::app::test_support::{build_app, test_path};
@@ -312,11 +337,13 @@ mod tests {
         app.draft_set("Buy milk tomorrow".into());
         assert_eq!(app.add_from_draft(), crate::app::AddOutcome::Parsed);
         assert_eq!(app.tasks().len(), 0);
+        assert_eq!(app.draft.text(), "Buy milk due:2026-05-07 @Paul");
         let outcome = app.add_from_draft();
         assert_eq!(outcome, crate::app::AddOutcome::Saved);
         assert_eq!(app.tasks().len(), 1);
         assert!(app.tasks()[0].raw.contains("Buy milk"));
         assert_eq!(app.tasks()[0].due.as_deref(), Some("2026-05-07"));
+        assert_eq!(app.tasks()[0].contexts, vec!["Paul"]);
     }
 
     #[test]
@@ -326,7 +353,19 @@ mod tests {
         let outcome = app.add_from_draft();
         assert_eq!(outcome, crate::app::AddOutcome::Saved);
         assert_eq!(app.tasks().len(), 1);
-        assert!(app.tasks()[0].raw.ends_with("Buy milk"));
+        assert!(app.tasks()[0].raw.ends_with("Buy milk @Paul"));
+        assert_eq!(app.tasks()[0].contexts, vec!["Paul"]);
         assert_eq!(app.flash_active(), Some("added"));
+    }
+
+    #[test]
+    fn add_from_draft_keeps_explicit_context() {
+        let mut app = build_app("");
+        app.draft_set("Buy milk @errands".into());
+        let outcome = app.add_from_draft();
+        assert_eq!(outcome, crate::app::AddOutcome::Saved);
+        assert_eq!(app.tasks().len(), 1);
+        assert_eq!(app.tasks()[0].contexts, vec!["errands"]);
+        assert!(!app.tasks()[0].raw.contains("@Paul"));
     }
 }

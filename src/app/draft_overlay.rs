@@ -335,6 +335,16 @@ impl App {
         }
     }
 
+    pub fn slash_select(&mut self, idx: usize) {
+        let n = self.slash_matches().len();
+        if n == 0 {
+            return;
+        }
+        if let Some(DraftOverlay::SlashMenu(state)) = self.draft.overlay_mut() {
+            state.selected = idx.min(n - 1);
+        }
+    }
+
     /// Cancel the slash menu and remove the `/filter` literal from the buffer.
     pub fn slash_cancel(&mut self) {
         let Some(DraftOverlay::SlashMenu(state)) = self.draft.overlay() else {
@@ -450,6 +460,13 @@ impl App {
         if let Some(d) = next {
             s.focused = d;
         }
+    }
+
+    pub fn calendar_focus(&mut self, date: NaiveDate) {
+        let Some(DraftOverlay::Calendar(s)) = self.draft.overlay_mut() else {
+            return;
+        };
+        s.focused = date;
     }
 
     pub fn calendar_set_relative(&mut self, days: i64) {
@@ -599,6 +616,58 @@ impl App {
         }
     }
 
+    pub fn recurrence_builder_auto_triggered(&self) -> bool {
+        matches!(
+            self.draft.overlay(),
+            Some(DraftOverlay::RecurrenceBuilder(RecurrenceBuilderState {
+                anchor: Some(_),
+                ..
+            }))
+        )
+    }
+
+    pub fn recurrence_anchor_has_value(&self) -> bool {
+        let Some(DraftOverlay::RecurrenceBuilder(s)) = self.draft.overlay() else {
+            return false;
+        };
+        let Some(anchor) = s.anchor else {
+            return false;
+        };
+        let Some((value, has_space)) =
+            anchored_rec_value(self.draft.text(), anchor, self.draft.cursor())
+        else {
+            return false;
+        };
+        !has_space && !value.is_empty()
+    }
+
+    pub fn recurrence_builder_revalidate(&mut self) {
+        let Some(DraftOverlay::RecurrenceBuilder(s)) = self.draft.overlay() else {
+            return;
+        };
+        let Some(anchor) = s.anchor else {
+            return;
+        };
+        let Some((value, has_space)) =
+            anchored_rec_value(self.draft.text(), anchor, self.draft.cursor())
+        else {
+            self.draft.set_overlay(None);
+            return;
+        };
+        if has_space {
+            self.draft.set_overlay(None);
+            return;
+        }
+        let parsed = recurrence::parse_rec_spec(value);
+        if let Some(spec) = parsed
+            && let Some(DraftOverlay::RecurrenceBuilder(s)) = self.draft.overlay_mut()
+        {
+            s.interval = spec.n.max(1);
+            s.unit = spec.unit;
+            s.strict = spec.strict;
+        }
+    }
+
     pub fn recurrence_focus(&mut self, delta: i32) {
         let Some(DraftOverlay::RecurrenceBuilder(s)) = self.draft.overlay_mut() else {
             return;
@@ -611,6 +680,29 @@ impl App {
         let cur = order.iter().position(|f| *f == s.field).unwrap_or(0) as i32;
         let next = ((cur + delta).rem_euclid(order.len() as i32)) as usize;
         s.field = order[next];
+    }
+
+    pub fn recurrence_focus_field(&mut self, field: BuilderField) {
+        let Some(DraftOverlay::RecurrenceBuilder(s)) = self.draft.overlay_mut() else {
+            return;
+        };
+        s.field = field;
+    }
+
+    pub fn recurrence_set_unit(&mut self, unit: RecUnit) {
+        let Some(DraftOverlay::RecurrenceBuilder(s)) = self.draft.overlay_mut() else {
+            return;
+        };
+        s.unit = unit;
+        s.field = BuilderField::Unit;
+    }
+
+    pub fn recurrence_set_strict(&mut self, strict: bool) {
+        let Some(DraftOverlay::RecurrenceBuilder(s)) = self.draft.overlay_mut() else {
+            return;
+        };
+        s.strict = strict;
+        s.field = BuilderField::Mode;
     }
 
     /// Adjust the currently-focused field. `+1`/`-1` increments interval or
@@ -690,6 +782,13 @@ impl App {
         let cur = s.selected as i32;
         let next = (cur + if forward { 1 } else { -1 }).rem_euclid(n);
         s.selected = next as u8;
+    }
+
+    pub fn priority_select(&mut self, selected: u8) {
+        let Some(DraftOverlay::PriorityChooser(s)) = self.draft.overlay_mut() else {
+            return;
+        };
+        s.selected = selected.min(3);
     }
 
     pub fn priority_accept(&mut self) {
@@ -866,6 +965,20 @@ fn find_kv_value(text: &str, key: &str) -> Option<String> {
     let range = find_kv_token_range(text, key)?;
     let tok = &text[range];
     tok.split_once(':').map(|(_, v)| v.to_string())
+}
+
+fn anchored_rec_value(text: &str, anchor: usize, cursor: usize) -> Option<(&str, bool)> {
+    let prefix = "rec:";
+    let value_start = anchor.checked_add(prefix.len())?;
+    if text.get(anchor..value_start) != Some(prefix) {
+        return None;
+    }
+    let cursor = cursor.min(text.len());
+    if cursor < value_start {
+        return None;
+    }
+    let value = text.get(value_start..cursor)?;
+    Some((value, value.chars().any(char::is_whitespace)))
 }
 
 /// Leading priority letter, if the line starts with `(X) `.

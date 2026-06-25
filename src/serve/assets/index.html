@@ -183,7 +183,7 @@
     }
     for (const raw of items) {
       const li = document.createElement("li");
-      const m = /^(?:\(([A-Z])\)\s+)?(?:(\d{4}-\d{2}-\d{2})\s+)?(.*)$/.exec(raw);
+      const m = /^(?:\(([1-9A-Z])\)\s+)?(?:(\d{4}-\d{2}-\d{2})\s+)?(.*)$/.exec(raw);
       if (m) {
         if (m[1]) {
           const s = document.createElement("span");

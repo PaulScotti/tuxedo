@@ -38,6 +38,15 @@ pub struct Theme {
 impl Theme {
     pub fn priority_color(&self, p: char) -> Color {
         match p {
+            '1' => Color::Rgb(0xe0, 0x6c, 0x75),
+            '2' => Color::Rgb(0xd1, 0x9a, 0x66),
+            '3' => Color::Rgb(0xe5, 0xc0, 0x7b),
+            '4' => Color::Rgb(0x98, 0xc3, 0x79),
+            '5' => Color::Rgb(0x56, 0xb6, 0xc2),
+            '6' => Color::Rgb(0x61, 0xaf, 0xef),
+            '7' => Color::Rgb(0xc6, 0x78, 0xdd),
+            '8' => Color::Rgb(0xff, 0x79, 0xc6),
+            '9' => Color::Rgb(0xab, 0xb2, 0xbf),
             'A' => self.pri_a,
             'B' => self.pri_b,
             'C' => self.pri_c,

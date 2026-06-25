@@ -147,6 +147,11 @@ impl App {
         self.draft.step_autocomplete(n, forward);
     }
 
+    pub fn autocomplete_select(&mut self, idx: usize) {
+        let n = self.autocomplete_matches().len();
+        self.draft.select_autocomplete(idx, n);
+    }
+
     /// What `add_from_draft` would parse if the user hit Enter now: the
     /// trimmed draft, with today's date prepended when no priority/date/done
     /// marker is already present, run through `parse_line`. Returns None for

@@ -56,6 +56,8 @@ pub enum Action {
     OpenShare,
     /// Open the theme picker dialog (j/k to preview, Enter to accept).
     OpenThemePicker,
+    /// Run an explicit Google Calendar sync for eligible tasks.
+    SyncCalendar,
 }
 
 impl Action {
@@ -106,6 +108,7 @@ impl Action {
             "escape_stack" | "escape" => Some(Self::EscapeStack),
             "open_share" | "share" => Some(Self::OpenShare),
             "open_theme_picker" | "theme_picker" => Some(Self::OpenThemePicker),
+            "sync_calendar" | "calendar_sync" | "gcal_sync" => Some(Self::SyncCalendar),
             _ => None,
         }
     }
@@ -132,6 +135,18 @@ mod tests {
         assert_eq!(
             Action::from_keybind_name("theme_picker"),
             Some(Action::OpenThemePicker)
+        );
+    }
+
+    #[test]
+    fn sync_calendar_is_rebindable() {
+        assert_eq!(
+            Action::from_keybind_name("sync_calendar"),
+            Some(Action::SyncCalendar)
+        );
+        assert_eq!(
+            Action::from_keybind_name("gcal_sync"),
+            Some(Action::SyncCalendar)
         );
     }
 }

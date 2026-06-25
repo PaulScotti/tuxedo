@@ -131,6 +131,45 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(footer).style(bg), footer_area);
 }
 
+pub fn hit_index(area: Rect, app: &App, x: u16, y: u16) -> Option<usize> {
+    let inner = inner_rect(area);
+    let [_input_area, _divider_area, list_area, _footer_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    if !crate::ui::contains(list_area, x, y) {
+        return None;
+    }
+    let hits = app.command_palette.hits();
+    if hits.is_empty() {
+        return None;
+    }
+    let list_h = usize::from(list_area.height);
+    if list_h == 0 {
+        return None;
+    }
+    let cursor = app.command_palette.cursor.min(hits.len() - 1);
+    let start = if cursor < list_h {
+        0
+    } else {
+        cursor + 1 - list_h
+    };
+    let idx = start + usize::from(y.saturating_sub(list_area.y));
+    (idx < hits.len()).then_some(idx)
+}
+
+fn inner_rect(area: Rect) -> Rect {
+    Rect {
+        x: area.x.saturating_add(1),
+        y: area.y.saturating_add(1),
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    }
+}
+
 fn render_row<'a>(
     entry: palette::PaletteEntry,
     match_positions: &[usize],

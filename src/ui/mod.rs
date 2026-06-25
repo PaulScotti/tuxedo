@@ -4,6 +4,7 @@ use ratatui::style::Style;
 use ratatui::widgets::{Block, Clear};
 
 use crate::app::{App, Mode, View};
+use crate::todo::Task;
 
 pub mod archive;
 pub mod command_palette;
@@ -24,12 +25,28 @@ pub mod theme_picker;
 pub mod title;
 pub mod welcome;
 
+pub(crate) fn task_length_label(task: &Task) -> Option<String> {
+    task.length
+        .as_deref()
+        .map(|_| duration_label(task.length_minutes()))
+}
+
+pub(crate) fn duration_label(minutes: u32) -> String {
+    let hours = minutes / 60;
+    let mins = minutes % 60;
+    match (hours, mins) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h{m}m"),
+    }
+}
+
 // Pane and overlay sizing. Promoted out of inline literals so the three
 // `MIN_BODY_W` references below stay in sync, and so tweaking a sidebar
 // width is a one-line change.
-const LEFT_PANE_W: u16 = 26;
-const RIGHT_PANE_W: u16 = 34;
-const MIN_BODY_W: u16 = 40;
+pub const LEFT_PANE_W: u16 = 26;
+pub const RIGHT_PANE_W: u16 = 34;
+pub const MIN_BODY_W: u16 = 40;
 
 const DIALOG_H: u16 = 8;
 const DIALOG_MIN_W: u16 = 40;
@@ -46,6 +63,15 @@ const PALETTE_MAX_H: u16 = 20;
 const PALETTE_MIN_W: u16 = 50;
 const PALETTE_MAX_W: u16 = 80;
 
+#[derive(Debug, Clone, Copy)]
+pub struct FrameAreas {
+    pub body: Rect,
+    pub bottom: Rect,
+    pub left: Option<Rect>,
+    pub center: Rect,
+    pub right: Option<Rect>,
+}
+
 pub fn draw(frame: &mut Frame, app: &App) {
     let theme = app.theme();
     let area = frame.area();
@@ -53,6 +79,90 @@ pub fn draw(frame: &mut Frame, app: &App) {
     // Paint full background.
     frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
 
+    let areas = frame_areas(area, app);
+    let body_area = areas.body;
+    let bottom_area = areas.bottom;
+    let left_area = areas.left;
+    let center_area = areas.center;
+    let right_area = areas.right;
+
+    if let Some(la) = left_area {
+        filters::render(frame, la, app);
+    }
+    match app.view() {
+        View::List => list::render(frame, center_area, app),
+        View::Archive => archive::render(frame, center_area, app),
+    }
+    if let Some(ra) = right_area {
+        detail::render(frame, ra, app);
+    }
+
+    if app.prefs.layout.status_bar {
+        if app.mode == Mode::Search {
+            status::render_command_line(frame, bottom_area, app);
+        } else {
+            status::render(frame, bottom_area, app);
+        }
+    }
+
+    // Overlays
+    match app.mode {
+        Mode::Insert => {
+            let dlg = insert_dialog_rect(area, center_area);
+            frame.render_widget(Clear, dlg);
+            dialog::render(frame, dlg, app);
+            // At most one overlay shows at a time. The autocomplete popup is
+            // suppressed while a metadata picker is open so we don't stack
+            // two floating panels in the same spot.
+            if !dialog::render_overlay(frame, dlg, area, app) {
+                dialog::render_autocomplete(frame, dlg, area, app);
+            }
+        }
+        Mode::Help => {
+            let r = help_rect(area);
+            frame.render_widget(Clear, r);
+            help::render(frame, r, app);
+        }
+        Mode::Settings => {
+            frame.render_widget(Clear, body_area);
+            settings::render(frame, body_area, app);
+        }
+        Mode::PromptProject | Mode::PromptContext | Mode::PromptSaveFilter => {
+            let r = prompt_rect(area);
+            frame.render_widget(Clear, r);
+            dialog::render_prompt(frame, r, app);
+            if matches!(app.mode, Mode::PromptProject | Mode::PromptContext) {
+                dialog::render_autocomplete(frame, r, area, app);
+            }
+        }
+        Mode::CommandPalette => {
+            let r = palette_rect(area);
+            frame.render_widget(Clear, r);
+            command_palette::render(frame, r, app);
+        }
+        Mode::Share => {
+            let r = share_rect(area, app);
+            frame.render_widget(Clear, r);
+            share::render(frame, r, app);
+        }
+        Mode::PickTheme => {
+            let r = palette_rect(area);
+            frame.render_widget(Clear, r);
+            theme_picker::render(frame, r, app);
+        }
+        Mode::Welcome => {
+            let r = welcome_rect(area);
+            frame.render_widget(Clear, r);
+            welcome::render(frame, r, app);
+        }
+        _ => {}
+    }
+    // OSC 8 hyperlinks are applied post-draw by the caller (see
+    // `hyperlinks::collect` + `emit_overlay`). Doing it inside the buffer
+    // breaks ratatui's diff width calculation — keep cell symbols pristine.
+}
+
+pub fn frame_areas(area: Rect, app: &App) -> FrameAreas {
     let bottom = if app.prefs.layout.status_bar { 1 } else { 0 };
     let [body_area, bottom_area] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(bottom)]).areas(area);
@@ -83,97 +193,54 @@ pub fn draw(frame: &mut Frame, app: &App) {
         (false, false) => (None, chunks[0], None),
     };
 
-    if let Some(la) = left_area {
-        filters::render(frame, la, app);
+    FrameAreas {
+        body: body_area,
+        bottom: bottom_area,
+        left: left_area,
+        center: center_area,
+        right: right_area,
     }
-    match app.view() {
-        View::List => list::render(frame, center_area, app),
-        View::Archive => archive::render(frame, center_area, app),
-    }
-    if let Some(ra) = right_area {
-        detail::render(frame, ra, app);
-    }
+}
 
-    if app.prefs.layout.status_bar {
-        if app.mode == Mode::Search {
-            status::render_command_line(frame, bottom_area, app);
-        } else {
-            status::render(frame, bottom_area, app);
-        }
-    }
+pub fn insert_dialog_rect(area: Rect, center_area: Rect) -> Rect {
+    let dlg_w: u16 = (u32::from(center_area.width) * 4 / 5)
+        .clamp(u32::from(DIALOG_MIN_W), u32::from(DIALOG_MAX_W)) as u16;
+    centered_in(area, dlg_w, DIALOG_H)
+}
 
-    // Overlays
-    match app.mode {
-        Mode::Insert => {
-            let dlg_w: u16 = (u32::from(center_area.width) * 4 / 5)
-                .clamp(u32::from(DIALOG_MIN_W), u32::from(DIALOG_MAX_W))
-                as u16;
-            let dlg = centered_in(area, dlg_w, DIALOG_H);
-            frame.render_widget(Clear, dlg);
-            dialog::render(frame, dlg, app);
-            // At most one overlay shows at a time. The autocomplete popup is
-            // suppressed while a metadata picker is open so we don't stack
-            // two floating panels in the same spot.
-            if !dialog::render_overlay(frame, dlg, area, app) {
-                dialog::render_autocomplete(frame, dlg, area, app);
-            }
-        }
-        Mode::Help => {
-            let h: u16 = area.height.saturating_sub(3).min(HELP_MAX_H);
-            let w: u16 = (u32::from(area.width) * 9 / 10)
-                .clamp(u32::from(HELP_MIN_W), u32::from(HELP_MAX_W))
-                as u16;
-            let r = centered_in(area, w, h);
-            frame.render_widget(Clear, r);
-            help::render(frame, r, app);
-        }
-        Mode::Settings => {
-            frame.render_widget(Clear, body_area);
-            settings::render(frame, body_area, app);
-        }
-        Mode::PromptProject | Mode::PromptContext | Mode::PromptSaveFilter => {
-            let w: u16 = PROMPT_MAX_W.min(area.width.saturating_sub(4));
-            let r = centered_in(area, w, PROMPT_H);
-            frame.render_widget(Clear, r);
-            dialog::render_prompt(frame, r, app);
-            if matches!(app.mode, Mode::PromptProject | Mode::PromptContext) {
-                dialog::render_autocomplete(frame, r, area, app);
-            }
-        }
-        Mode::CommandPalette => {
-            let h: u16 = area.height.saturating_sub(4).min(PALETTE_MAX_H);
-            let w: u16 = (u32::from(area.width) * 3 / 5)
-                .clamp(u32::from(PALETTE_MIN_W), u32::from(PALETTE_MAX_W))
-                as u16;
-            let r = centered_in(area, w, h);
-            frame.render_widget(Clear, r);
-            command_palette::render(frame, r, app);
-        }
-        Mode::Share => {
-            let (w, h) = share::size_for(app);
-            let r = centered_in(area, w, h);
-            frame.render_widget(Clear, r);
-            share::render(frame, r, app);
-        }
-        Mode::PickTheme => {
-            let h: u16 = area.height.saturating_sub(4).min(PALETTE_MAX_H);
-            let w: u16 = (u32::from(area.width) * 3 / 5)
-                .clamp(u32::from(PALETTE_MIN_W), u32::from(PALETTE_MAX_W))
-                as u16;
-            let r = centered_in(area, w, h);
-            frame.render_widget(Clear, r);
-            theme_picker::render(frame, r, app);
-        }
-        Mode::Welcome => {
-            let r = centered_in(area, welcome::WIDTH, welcome::HEIGHT);
-            frame.render_widget(Clear, r);
-            welcome::render(frame, r, app);
-        }
-        _ => {}
-    }
-    // OSC 8 hyperlinks are applied post-draw by the caller (see
-    // `hyperlinks::collect` + `emit_overlay`). Doing it inside the buffer
-    // breaks ratatui's diff width calculation — keep cell symbols pristine.
+pub fn help_rect(area: Rect) -> Rect {
+    let h: u16 = area.height.saturating_sub(3).min(HELP_MAX_H);
+    let w: u16 =
+        (u32::from(area.width) * 9 / 10).clamp(u32::from(HELP_MIN_W), u32::from(HELP_MAX_W)) as u16;
+    centered_in(area, w, h)
+}
+
+pub fn prompt_rect(area: Rect) -> Rect {
+    let w: u16 = PROMPT_MAX_W.min(area.width.saturating_sub(4));
+    centered_in(area, w, PROMPT_H)
+}
+
+pub fn palette_rect(area: Rect) -> Rect {
+    let h: u16 = area.height.saturating_sub(4).min(PALETTE_MAX_H);
+    let w: u16 = (u32::from(area.width) * 3 / 5)
+        .clamp(u32::from(PALETTE_MIN_W), u32::from(PALETTE_MAX_W)) as u16;
+    centered_in(area, w, h)
+}
+
+pub fn welcome_rect(area: Rect) -> Rect {
+    centered_in(area, welcome::WIDTH, welcome::HEIGHT)
+}
+
+pub fn share_rect(area: Rect, app: &App) -> Rect {
+    let (w, h) = share::size_for(app);
+    centered_in(area, w, h)
+}
+
+pub fn contains(area: Rect, x: u16, y: u16) -> bool {
+    x >= area.x
+        && x < area.x.saturating_add(area.width)
+        && y >= area.y
+        && y < area.y.saturating_add(area.height)
 }
 
 pub(crate) fn centered_in(parent: Rect, w: u16, h: u16) -> Rect {

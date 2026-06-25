@@ -218,6 +218,11 @@ pub const ENTRIES: &[PaletteEntry] = &[
         action: Action::OpenShare,
     },
     PaletteEntry {
+        label: "sync Google Calendar",
+        keys: "C",
+        action: Action::SyncCalendar,
+    },
+    PaletteEntry {
         label: "escape / clear",
         keys: "Esc",
         action: Action::EscapeStack,
@@ -306,6 +311,14 @@ impl CommandPaletteState {
         let cur = self.cursor.min(len - 1) as i32;
         let next = (cur + dir).rem_euclid(len as i32) as usize;
         self.cursor = next;
+    }
+
+    pub fn select(&mut self, idx: usize) {
+        let len = self.cached_hits.len();
+        if len == 0 {
+            return;
+        }
+        self.cursor = idx.min(len - 1);
     }
 
     /// Action under the highlight, if any. Returns `None` when the filter
@@ -531,6 +544,7 @@ mod tests {
             Action::EscapeStack,
             Action::OpenShare,
             Action::OpenThemePicker,
+            Action::SyncCalendar,
             Action::Reschedule,
         ];
         for a in required {

@@ -156,6 +156,15 @@ fn push_token_spans<'a>(
         ));
         return;
     }
+    if token.strip_prefix("l:").is_some_and(|v| !v.is_empty()) {
+        spans.push(Span::styled(
+            token,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        return;
+    }
     // URLs are picked off before the generic key:value branch — `http:` would
     // otherwise classify as a lowercase key and steal the underline + accent
     // styling that doubles as the OSC 8 hyperlink marker (see `ui::hyperlinks`).
@@ -535,6 +544,31 @@ mod tests {
             Some(MUTED.dim),
             "URL must not pick up the dim key-value color",
         );
+    }
+
+    #[test]
+    fn length_token_is_recognized_metadata() {
+        let task = parse_line("Write proposal l:1h").unwrap();
+        let opts = RowOpts {
+            idx_label: 0,
+            cursor: false,
+            multi_mode: false,
+            multi_checked: false,
+            selected: false,
+            show_line_num: false,
+            match_term: None,
+            today: "2026-05-06",
+            hidden_keys: &[],
+        };
+        let line = build_line(&task, opts, &MUTED);
+        let span = line
+            .spans
+            .iter()
+            .find(|s| s.content.as_ref() == "l:1h")
+            .expect("length token rendered");
+
+        assert_eq!(span.style.fg, Some(MUTED.accent));
+        assert!(span.style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]

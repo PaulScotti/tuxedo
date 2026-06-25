@@ -83,6 +83,15 @@ fn build_lines<'a>(
             ],
         ));
     }
+    if let Some(length) = crate::ui::task_length_label(t) {
+        rows.push(line_panel(
+            theme,
+            vec![
+                Span::styled(" length    ", Style::default().fg(theme.dim)),
+                Span::styled(length, Style::default().fg(theme.accent)),
+            ],
+        ));
+    }
     rows.push(line_panel(
         theme,
         vec![
@@ -184,6 +193,14 @@ fn style_raw_token<'a>(
     }
     if let Some(rest) = token.strip_prefix("due:") {
         return Span::styled(token, due_token_style(task.done, rest, today, theme));
+    }
+    if token.strip_prefix("l:").is_some_and(|v| !v.is_empty()) {
+        return Span::styled(
+            token,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        );
     }
     if is_url_token(token) {
         return Span::styled(token, url_token_style(task.done, theme));

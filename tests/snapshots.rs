@@ -22,7 +22,7 @@ use ratatui::style::{Color, Modifier};
 
 use tuxedo::app::{
     App, BuilderField, CalendarState, CalendarTarget, Density, DraftOverlay, Mode,
-    PriorityChooserState, RecurrenceBuilderState, SlashMenuState, View,
+    PriorityChooserState, RecurrenceBuilderState, SlashMenuState, Sort, View,
 };
 use tuxedo::config::Config;
 use tuxedo::recurrence::RecUnit;
@@ -60,6 +60,13 @@ fn make_app() -> App {
     // Compact density keeps each scene dense and stable: blank-line counts
     // shift with density, which would churn snapshots without adding signal.
     app.prefs.density = Density::Compact;
+    // Most broad UI snapshots keep the detail pane visible even though the
+    // user-facing default now starts with only the left sidebar.
+    app.prefs.layout.right = true;
+    // Most broad UI snapshots pin priority sort so default-sort preference
+    // changes do not churn unrelated scenes.
+    app.prefs.sort = Sort::Priority;
+    app.recompute_visible();
     app
 }
 
@@ -253,9 +260,9 @@ fn list_with_project_filter() {
 #[test]
 fn list_grouped_by_due() {
     let mut app = make_app();
-    // Default sort is Priority (groups by priority bucket); cycle once to
-    // exercise the Due grouping path which has different bucket logic.
-    app.cycle_sort();
+    app.prefs.sort = Sort::Due;
+    app.recompute_visible();
+    // Fresh-config default is Due; keep an explicit due-grouping snapshot.
     snapshot_app("list_grouped_by_due", &app);
 }
 
@@ -282,6 +289,9 @@ fn list_sidebar_empty_hints() {
     );
     app.config_path = Some(PathBuf::from(FIXTURE_CONFIG_PATH));
     app.prefs.density = Density::Compact;
+    app.prefs.layout.right = true;
+    app.prefs.sort = Sort::Priority;
+    app.recompute_visible();
     snapshot_app("list_sidebar_empty_hints", &app);
 }
 
@@ -440,6 +450,8 @@ fn empty_state() {
         Config::default(),
     );
     app.prefs.density = Density::Compact;
+    app.prefs.sort = Sort::Priority;
+    app.recompute_visible();
     app.prefs.layout.left = false;
     app.prefs.layout.right = false;
     snapshot_app("empty_state", &app);
@@ -455,6 +467,7 @@ fn welcome_overlay() {
         Config::default(),
     );
     app.prefs.density = Density::Compact;
+    app.prefs.layout.right = true;
     app.mode = Mode::Welcome;
     snapshot_app("welcome_overlay", &app);
 }
@@ -498,9 +511,8 @@ fn list_scrolls_to_keep_cursor_visible_when_below_fold() {
     app.prefs.layout.right = false;
     // Switch to file-order sort so rows render flat (no priority/due groups
     // injecting extra header lines into the line-index math).
-    while app.prefs.sort != tuxedo::app::Sort::File {
-        app.cycle_sort();
-    }
+    app.prefs.sort = Sort::File;
+    app.recompute_visible();
 
     let cursor_target = 40usize;
     app.cursor = cursor_target;

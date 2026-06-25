@@ -42,20 +42,35 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
 const SUBCOMMANDS: &[&str] = &[
     "add", "a", "append", "app", "prepend", "prep", "replace", "pri", "p", "depri", "dp", "done",
     "do", "complete", "del", "rm", "archive", "list", "ls", "listall", "lsa", "listpri", "lsp",
-    "listproj", "lsprj", "listcon", "lsc",
+    "listproj", "lsprj", "listcon", "lsc", "gcal",
 ];
 
-/// Locate the subcommand: the first non-global token, if it is a known
-/// subcommand. Returns its index in `argv`. Global flags (`--json`, `-f`/
-/// `--force`) may precede it, todo.sh-style.
-fn find_subcommand(argv: &[String]) -> Option<usize> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SubcommandPos {
+    cmd: usize,
+    path: Option<usize>,
+}
+
+/// Locate the subcommand. The normal shape is the first non-global token, but
+/// `gcal` also accepts the TUI-style `PATH gcal sync` form so the same
+/// explicit todo path works for manual calendar syncs.
+fn find_subcommand(argv: &[String]) -> Option<SubcommandPos> {
     let mut i = 0;
     while i < argv.len() {
         let a = argv[i].as_str();
         if a == "--json" || a == "-f" || a == "--force" {
             i += 1;
         } else {
-            return SUBCOMMANDS.contains(&a).then_some(i);
+            if SUBCOMMANDS.contains(&a) {
+                return Some(SubcommandPos { cmd: i, path: None });
+            }
+            if argv.get(i + 1).is_some_and(|next| next == "gcal") {
+                return Some(SubcommandPos {
+                    cmd: i + 1,
+                    path: Some(i),
+                });
+            }
+            return None;
         }
     }
     None
@@ -66,14 +81,18 @@ fn find_subcommand(argv: &[String]) -> Option<usize> {
 /// invocation, so the caller falls through to the TUI. Otherwise returns the
 /// process exit code (0 ok, 1 user error, 2 usage error).
 pub fn run(argv: &[String]) -> Result<Option<i32>> {
-    let Some(cmd_pos) = find_subcommand(argv) else {
+    let Some(pos) = find_subcommand(argv) else {
         return Ok(None);
     };
+    let cmd_pos = pos.cmd;
     let cmd = argv[cmd_pos].clone();
     // Everything except the subcommand token is options + the command's args.
     let mut rest: Vec<String> = Vec::with_capacity(argv.len().saturating_sub(1));
-    rest.extend_from_slice(&argv[..cmd_pos]);
-    rest.extend_from_slice(&argv[cmd_pos + 1..]);
+    for (i, arg) in argv.iter().enumerate() {
+        if i != cmd_pos && Some(i) != pos.path {
+            rest.push(arg.clone());
+        }
+    }
 
     let args = match parse_args(&rest) {
         Ok(a) => a,
@@ -84,7 +103,8 @@ pub fn run(argv: &[String]) -> Result<Option<i32>> {
     };
 
     // todo.sh-style path resolution via $TODO_FILE / $TODO_DIR / $DONE_FILE.
-    let path = crate::cli::resolve_path(None).context("resolving todo file")?;
+    let path_arg = pos.path.map(|i| argv[i].clone());
+    let path = crate::cli::resolve_path(path_arg).context("resolving todo file")?;
     let done = crate::cli::done_path(&path);
     let body = match std::fs::read_to_string(&path) {
         Ok(s) => s,
@@ -112,6 +132,7 @@ pub fn run(argv: &[String]) -> Result<Option<i32>> {
         "listpri" | "lsp" => cmd_listpri(&store, pos, json),
         "listproj" | "lsprj" => cmd_listtags(&store, json, TagKind::Project),
         "listcon" | "lsc" => cmd_listtags(&store, json, TagKind::Context),
+        "gcal" => cmd_gcal(&store, pos, json),
         other => {
             eprintln!("tuxedo: unknown command: {other}");
             2
@@ -175,6 +196,114 @@ fn store_error(json: bool, action: &str, e: impl std::fmt::Display) -> i32 {
         eprintln!("tuxedo: {e}");
     }
     1
+}
+
+fn cmd_gcal(store: &Store, pos: &[String], json: bool) -> i32 {
+    let Some(subcmd) = pos.first().map(String::as_str) else {
+        return usage("gcal auth|plan|sync");
+    };
+    match subcmd {
+        "auth" => match crate::gcal::auth() {
+            Ok(()) => 0,
+            Err(e) => store_error(json, "gcal auth", e),
+        },
+        "plan" => match crate::gcal::plan(store.tasks(), store.today()) {
+            Ok(plan) => {
+                if json {
+                    print_gcal_plan_json(&plan);
+                } else {
+                    print_gcal_plan(&plan);
+                }
+                0
+            }
+            Err(e) => store_error(json, "gcal plan", e),
+        },
+        "sync" => match crate::gcal::sync(store.tasks(), store.today(), store.file_path(), false) {
+            Ok(report) => {
+                print_gcal_report(&report, json);
+                0
+            }
+            Err(e) => store_error(json, "gcal sync", e),
+        },
+        _ => usage("gcal auth|plan|sync"),
+    }
+}
+
+fn print_gcal_report(report: &crate::gcal::SyncReport, json: bool) {
+    if json {
+        println!(
+            "{{\"ok\":true,\"action\":\"gcal sync\",\"planned\":{},\"inserted\":{},\"updated\":{},\"deleted\":{},\"unscheduled\":{}}}",
+            report.planned, report.inserted, report.updated, report.deleted, report.unscheduled
+        );
+    } else {
+        println!(
+            "GCAL: {} planned, {} inserted, {} updated, {} deleted, {} unscheduled.",
+            report.planned, report.inserted, report.updated, report.deleted, report.unscheduled
+        );
+    }
+}
+
+fn print_gcal_plan(plan: &[crate::calendar::PlannedEvent]) {
+    for event in plan {
+        match (event.start, event.end) {
+            (Some(start), Some(end)) => {
+                println!(
+                    "{} {}-{} {} ({}m)",
+                    event.due,
+                    start.format("%H:%M"),
+                    end.format("%H:%M"),
+                    event.title,
+                    event.duration_minutes
+                );
+            }
+            _ => println!(
+                "{} unscheduled {} ({}m)",
+                event.due, event.title, event.duration_minutes
+            ),
+        }
+    }
+}
+
+fn print_gcal_plan_json(plan: &[crate::calendar::PlannedEvent]) {
+    let mut out = String::from("{\"ok\":true,\"action\":\"gcal plan\",\"events\":[");
+    for (i, event) in plan.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        json::esc("task_index", &mut out);
+        out.push(':');
+        out.push_str(&event.task_index.to_string());
+        out.push(',');
+        json::esc("title", &mut out);
+        out.push(':');
+        json::esc(&event.title, &mut out);
+        out.push(',');
+        json::esc("due", &mut out);
+        out.push(':');
+        json::esc(&event.due.to_string(), &mut out);
+        out.push(',');
+        json::esc("duration_minutes", &mut out);
+        out.push(':');
+        out.push_str(&event.duration_minutes.to_string());
+        out.push(',');
+        json::esc("start", &mut out);
+        out.push(':');
+        match event.start {
+            Some(start) => json::esc(&start.to_string(), &mut out),
+            None => out.push_str("null"),
+        }
+        out.push(',');
+        json::esc("end", &mut out);
+        out.push(':');
+        match event.end {
+            Some(end) => json::esc(&end.to_string(), &mut out),
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
+    println!("{out}");
 }
 
 // ----- mutating commands -------------------------------------------------
@@ -266,10 +395,10 @@ fn cmd_pri(store: &mut Store, pos: &[String], json: bool) -> i32 {
     let p = pos[1].to_uppercase();
     let mut chars = p.chars();
     let (Some(c), None) = (chars.next(), chars.next()) else {
-        return usage("pri N PRIORITY (A-Z)");
+        return usage("pri N PRIORITY (1-9 or A-Z)");
     };
-    if !c.is_ascii_uppercase() {
-        return usage("pri N PRIORITY (A-Z)");
+    if !crate::todo::is_priority_char(c) {
+        return usage("pri N PRIORITY (1-9 or A-Z)");
     }
     let prefix = file_prefix(store);
     let old = store.tasks()[abs].priority;
@@ -646,14 +775,14 @@ fn cmd_listall(store: &Store, pos: &[String], json: bool) -> i32 {
 }
 
 fn cmd_listpri(store: &Store, pos: &[String], json: bool) -> i32 {
-    // Optional single PRIORITY filter (A-Z).
+    // Optional single PRIORITY filter (1-9 or A-Z).
     let only: Option<char> = match pos.first() {
         None => None,
         Some(s) => {
             let up = s.to_uppercase();
             let mut chars = up.chars();
             match (chars.next(), chars.next()) {
-                (Some(c), None) if c.is_ascii_uppercase() => Some(c),
+                (Some(c), None) if crate::todo::is_priority_char(c) => Some(c),
                 _ => return usage("listpri [PRIORITY]"),
             }
         }
@@ -729,13 +858,40 @@ mod tests {
 
     #[test]
     fn find_subcommand_after_global_flags() {
-        assert_eq!(find_subcommand(&argv(&["add", "buy"])), Some(0));
-        assert_eq!(find_subcommand(&argv(&["--json", "ls"])), Some(1));
+        assert_eq!(
+            find_subcommand(&argv(&["add", "buy"])),
+            Some(SubcommandPos { cmd: 0, path: None })
+        );
+        assert_eq!(
+            find_subcommand(&argv(&["--json", "ls"])),
+            Some(SubcommandPos { cmd: 1, path: None })
+        );
         // `-f`/`--force` take no value; the next token is the subcommand.
-        assert_eq!(find_subcommand(&argv(&["-f", "del", "3"])), Some(1));
+        assert_eq!(
+            find_subcommand(&argv(&["-f", "del", "3"])),
+            Some(SubcommandPos { cmd: 1, path: None })
+        );
         assert_eq!(
             find_subcommand(&argv(&["--force", "--json", "done", "3"])),
-            Some(2)
+            Some(SubcommandPos { cmd: 2, path: None })
+        );
+    }
+
+    #[test]
+    fn find_subcommand_allows_path_before_gcal() {
+        assert_eq!(
+            find_subcommand(&argv(&["~/todo", "gcal", "sync"])),
+            Some(SubcommandPos {
+                cmd: 1,
+                path: Some(0)
+            })
+        );
+        assert_eq!(
+            find_subcommand(&argv(&["--json", "~/todo", "gcal", "plan"])),
+            Some(SubcommandPos {
+                cmd: 2,
+                path: Some(1)
+            })
         );
     }
 

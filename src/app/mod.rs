@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::thread;
 
 use crate::config::Config;
 use crate::core::Store;
@@ -92,6 +93,10 @@ pub struct App {
     /// Receiver for the background update check. Drained each tick; cleared
     /// once a result has been received or the sender hung up.
     update_check: Option<Receiver<Option<String>>>,
+    /// Receiver for an explicit Google Calendar sync started from the TUI.
+    /// Presence means a sync is in flight; drained each tick so the UI can
+    /// show a progress indicator without blocking on network calls.
+    gcal_sync: Option<Receiver<Result<crate::gcal::SyncReport, String>>>,
     /// User-named saved searches, loaded from config at startup and
     /// upserted via `fs`. Recalled with the `ff` picker.
     pub saved_filters: Vec<SavedFilter>,
@@ -167,6 +172,7 @@ impl App {
             visible_groups: Vec::new(),
             latest_version: None,
             update_check: None,
+            gcal_sync: None,
             saved_filters,
             saved_pick_restore: None,
             saved_pick_idx: 0,
@@ -277,6 +283,44 @@ impl App {
         }
     }
 
+    /// Drain an explicit Google Calendar sync started from the TUI. Returns
+    /// true when the visible state changed and the frame should redraw.
+    pub fn poll_gcal_sync(&mut self) -> bool {
+        let result = match &self.gcal_sync {
+            Some(rx) => rx.try_recv(),
+            None => return false,
+        };
+        match result {
+            Ok(Ok(report)) => {
+                self.gcal_sync = None;
+                self.flash(format!(
+                    "gcal synced: {} planned, {} inserted, {} updated, {} deleted, {} unscheduled",
+                    report.planned,
+                    report.inserted,
+                    report.updated,
+                    report.deleted,
+                    report.unscheduled
+                ));
+                true
+            }
+            Ok(Err(e)) => {
+                self.gcal_sync = None;
+                self.flash(format!("gcal sync failed: {e}"));
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.gcal_sync = None;
+                self.flash("gcal sync failed: worker disconnected");
+                true
+            }
+        }
+    }
+
+    pub fn gcal_sync_running(&self) -> bool {
+        self.gcal_sync.is_some()
+    }
+
     /// Returns the latest known release tag *if* it is strictly newer than
     /// the running binary. The status bar uses this to decide whether to
     /// draw an "update available" hint.
@@ -374,6 +418,24 @@ impl App {
         self.flash(msg);
         self.recompute_visible();
         self.save_prefs();
+    }
+
+    pub fn sync_gcal_now(&mut self) {
+        if self.gcal_sync.is_some() {
+            self.flash("gcal sync already running");
+            return;
+        }
+        let tasks = self.store.tasks().to_vec();
+        let today = self.store.today().to_string();
+        let source_path = self.store.file_path().to_path_buf();
+        let (tx, rx) = channel();
+        self.gcal_sync = Some(rx);
+        self.flash("gcal syncing...");
+        thread::spawn(move || {
+            let result =
+                crate::gcal::sync(&tasks, &today, &source_path, false).map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        });
     }
 
     /// Read-only view of the parsed task list. Mutations go through

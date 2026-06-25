@@ -50,6 +50,10 @@ pub struct Task {
     /// as the unparsed string so a malformed value round-trips intact through
     /// `serialize` — only the spawn-on-complete code path needs to parse it.
     pub rec: Option<String>,
+    /// Raw value of the `l:` (length) tag if present, e.g. `"15m"` or
+    /// `"1h"`. Stored unparsed so malformed values round-trip intact; callers
+    /// that need scheduling use `length_minutes`.
+    pub length: Option<String>,
     /// Raw value of the `t:` (threshold) tag if present, e.g. `"2026-08-01"`
     /// or `"-3d"`. Stored unparsed for round-trip integrity; the visibility
     /// filter parses it on demand via `crate::threshold`.
@@ -90,6 +94,7 @@ pub fn parse_line(raw: &str) -> Result<Task, ParseError> {
     let contexts = collect_tokens(rest, '@');
     let due = find_kv(rest, "due");
     let rec = find_kv(rest, "rec");
+    let length = find_kv(rest, "l");
     let threshold = find_kv(rest, "t");
 
     Ok(Task {
@@ -102,6 +107,7 @@ pub fn parse_line(raw: &str) -> Result<Task, ParseError> {
         contexts,
         due,
         rec,
+        length,
         threshold,
     })
 }
@@ -136,11 +142,15 @@ fn take_iso_date_prefix(s: &str) -> Option<(String, &str)> {
     None
 }
 
+pub fn is_priority_char(c: char) -> bool {
+    matches!(c, '1'..='9') || c.is_ascii_uppercase()
+}
+
 fn take_priority_prefix(s: &str) -> Option<(char, &str)> {
     let bytes = s.as_bytes();
     if bytes.len() >= 4
         && bytes[0] == b'('
-        && bytes[1].is_ascii_uppercase()
+        && is_priority_char(bytes[1] as char)
         && bytes[2] == b')'
         && (bytes[3] == b' ' || bytes[3] == b'\t')
     {
@@ -209,6 +219,15 @@ pub fn write_atomic(path: &Path, body: &str) -> std::io::Result<()> {
 }
 
 impl Task {
+    /// Duration in minutes for scheduling. Missing or malformed `l:` values
+    /// fall back to 30 minutes so existing tasks get a predictable default.
+    pub fn length_minutes(&self) -> u32 {
+        self.length
+            .as_deref()
+            .and_then(parse_length_minutes)
+            .unwrap_or(DEFAULT_LENGTH_MINUTES)
+    }
+
     /// Mark this task complete as of `today`. No-op if already done.
     /// The serialized line follows todo.txt convention: `x DONE CREATED BODY`,
     /// where `BODY` has had any leading priority/created-date stripped. If the
@@ -331,10 +350,36 @@ impl Task {
     }
 }
 
-/// True if `s` begins with a `(X) ` priority token.
+pub const DEFAULT_LENGTH_MINUTES: u32 = 30;
+
+/// Parse the value portion of an `l:` tag into minutes. Accepted examples:
+/// `15m`, `30min`, `1h`, `2hours`. Returns `None` for zero, missing units, or
+/// malformed values.
+pub fn parse_length_minutes(raw: &str) -> Option<u32> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let split = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    if split == 0 || split == raw.len() {
+        return None;
+    }
+    let n: u32 = raw[..split].parse().ok()?;
+    if n == 0 {
+        return None;
+    }
+    let unit = raw[split..].to_ascii_lowercase();
+    match unit.as_str() {
+        "m" | "min" | "mins" | "minute" | "minutes" => Some(n),
+        "h" | "hr" | "hrs" | "hour" | "hours" => n.checked_mul(60),
+        _ => None,
+    }
+}
+
+/// True if `s` begins with a priority token such as `(A) ` or `(1) `.
 pub fn starts_with_priority(s: &str) -> bool {
     let b = s.as_bytes();
-    b.len() >= 4 && b[0] == b'(' && b[1].is_ascii_uppercase() && b[2] == b')' && b[3] == b' '
+    b.len() >= 4 && b[0] == b'(' && is_priority_char(b[1] as char) && b[2] == b')' && b[3] == b' '
 }
 
 /// True if `s` begins with a `YYYY-MM-DD` token (followed by EOL or whitespace
@@ -358,7 +403,12 @@ pub fn starts_with_iso_date(s: &str) -> bool {
 /// input unchanged.
 pub fn strip_priority(raw: &str) -> &str {
     let b = raw.as_bytes();
-    if b.len() >= 4 && b[0] == b'(' && b[1].is_ascii_uppercase() && b[2] == b')' && b[3] == b' ' {
+    if b.len() >= 4
+        && b[0] == b'('
+        && is_priority_char(b[1] as char)
+        && b[2] == b')'
+        && b[3] == b' '
+    {
         return &raw[4..];
     }
     raw
@@ -482,10 +532,49 @@ mod tests {
     }
 
     #[test]
+    fn parses_numeric_priority() {
+        let t = parse_line("(1) 2026-04-28 Call dentist").unwrap();
+        assert_eq!(t.priority, Some('1'));
+        assert_eq!(t.created_date.as_deref(), Some("2026-04-28"));
+        assert_eq!(body_after_priority(&t.raw), "Call dentist");
+    }
+
+    #[test]
     fn parses_rec_tag() {
         let t = parse_line("2026-05-09 Pay rent due:2026-05-15 rec:+1m").unwrap();
         assert_eq!(t.rec.as_deref(), Some("+1m"));
         assert_eq!(t.due.as_deref(), Some("2026-05-15"));
+    }
+
+    #[test]
+    fn parses_length_tag_and_duration_minutes() {
+        let t = parse_line("Write proposal due:2026-06-24 l:1h").unwrap();
+        assert_eq!(t.length.as_deref(), Some("1h"));
+        assert_eq!(t.length_minutes(), 60);
+
+        let t = parse_line("Send followup due:2026-06-24 l:15m").unwrap();
+        assert_eq!(t.length.as_deref(), Some("15m"));
+        assert_eq!(t.length_minutes(), 15);
+    }
+
+    #[test]
+    fn length_defaults_to_thirty_minutes() {
+        let missing = parse_line("Write proposal due:2026-06-24").unwrap();
+        assert_eq!(missing.length, None);
+        assert_eq!(missing.length_minutes(), DEFAULT_LENGTH_MINUTES);
+
+        let malformed = parse_line("Write proposal due:2026-06-24 l:soon").unwrap();
+        assert_eq!(malformed.length.as_deref(), Some("soon"));
+        assert_eq!(malformed.length_minutes(), DEFAULT_LENGTH_MINUTES);
+    }
+
+    #[test]
+    fn parses_length_units() {
+        assert_eq!(parse_length_minutes("30m"), Some(30));
+        assert_eq!(parse_length_minutes("30min"), Some(30));
+        assert_eq!(parse_length_minutes("2hours"), Some(120));
+        assert_eq!(parse_length_minutes("0m"), None);
+        assert_eq!(parse_length_minutes("30"), None);
     }
 
     #[test]
@@ -537,6 +626,8 @@ mod tests {
         assert_eq!(with_rec, 1);
         let with_threshold = parsed.iter().filter(|t| t.threshold.is_some()).count();
         assert_eq!(with_threshold, 1);
+        let with_length = parsed.iter().filter(|t| t.length.is_some()).count();
+        assert_eq!(with_length, 0);
     }
 
     #[test]

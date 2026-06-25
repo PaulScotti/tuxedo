@@ -16,7 +16,7 @@ use crate::todo::{self, Task};
 
 /// Which canonical bucket a List-view row belongs to when the active sort is
 /// `Sort::Due`. `NoDue` covers tasks with no `due:` tag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ListDueBucket {
     Overdue,
     Today,
@@ -24,6 +24,7 @@ pub enum ListDueBucket {
     NextWeek,
     Later,
     NoDue,
+    Waiting,
 }
 
 impl ListDueBucket {
@@ -35,6 +36,7 @@ impl ListDueBucket {
             ListDueBucket::NextWeek => "NEXT WEEK",
             ListDueBucket::Later => "LATER",
             ListDueBucket::NoDue => "NO DUE DATE",
+            ListDueBucket::Waiting => "WAITING",
         }
     }
 }
@@ -54,6 +56,10 @@ pub fn get_week_cutoff(today: &str) -> Option<(String, String)> {
 
 /// If the date cannot be parsed we assign to Later
 pub fn due_bucket(task: &Task, today: &str) -> ListDueBucket {
+    if task.priority == Some('W') {
+        return ListDueBucket::Waiting;
+    }
+
     match task.due.as_deref() {
         None => ListDueBucket::NoDue,
         Some(d) => {
@@ -72,10 +78,10 @@ pub fn due_bucket(task: &Task, today: &str) -> ListDueBucket {
     }
 }
 
-pub fn sort_by_prefs(idxs: &mut [usize], tasks: &[Task], sort: Sort) {
+pub fn sort_by_prefs(idxs: &mut [usize], tasks: &[Task], sort: Sort, today: &str) {
     match sort {
         Sort::Priority => idxs.sort_by(cmp_priority(tasks)),
-        Sort::Due => idxs.sort_by(cmp_due(tasks)),
+        Sort::Due => idxs.sort_by(cmp_due(tasks, today)),
         Sort::File => { /* preserve order */ }
     }
 }
@@ -142,8 +148,8 @@ fn cmp_priority(tasks: &[Task]) -> impl Fn(&usize, &usize) -> Ordering + '_ {
     |&a, &b| {
         let ta = &tasks[a];
         let tb = &tasks[b];
-        let pa = ta.priority.unwrap_or('Z');
-        let pb = tb.priority.unwrap_or('Z');
+        let pa = priority_sort_key(ta.priority);
+        let pb = priority_sort_key(tb.priority);
         pa.cmp(&pb).then_with(|| {
             ta.due
                 .as_deref()
@@ -153,14 +159,30 @@ fn cmp_priority(tasks: &[Task]) -> impl Fn(&usize, &usize) -> Ordering + '_ {
     }
 }
 
-/// Sort by due-date asc (None last).
-fn cmp_due(tasks: &[Task]) -> impl Fn(&usize, &usize) -> Ordering + '_ {
+pub(crate) fn priority_sort_key(priority: Option<char>) -> u16 {
+    match priority {
+        Some(c @ '1'..='9') => u16::from(c as u8 - b'1'),
+        Some('W') => 1001,
+        Some(c) if c.is_ascii_uppercase() => 10 + u16::from(c as u8 - b'A'),
+        Some(_) => 200,
+        None => 1000,
+    }
+}
+
+/// Sort by due bucket, then priority inside that bucket, then due-date.
+fn cmp_due<'a>(tasks: &'a [Task], today: &'a str) -> impl Fn(&usize, &usize) -> Ordering + 'a {
     |&a, &b| {
-        tasks[a]
-            .due
-            .as_deref()
-            .unwrap_or("z")
-            .cmp(tasks[b].due.as_deref().unwrap_or("z"))
+        let ta = &tasks[a];
+        let tb = &tasks[b];
+        due_bucket(ta, today)
+            .cmp(&due_bucket(tb, today))
+            .then_with(|| priority_sort_key(ta.priority).cmp(&priority_sort_key(tb.priority)))
+            .then_with(|| {
+                ta.due
+                    .as_deref()
+                    .unwrap_or("z")
+                    .cmp(tb.due.as_deref().unwrap_or("z"))
+            })
     }
 }
 
@@ -203,5 +225,57 @@ mod tests {
         let tasks = crate::todo::parse_file(raw);
         let projects = unique_values(&tasks, |t| &t.projects);
         assert_eq!(projects, vec!["health".to_string(), "work".to_string()]);
+    }
+
+    #[test]
+    fn priority_sort_orders_numbers_before_letters_and_none_last() {
+        let raw = "(9) p9\nplain\n(W) waiting\n(2) p2 due:2026-05-03\n(1) p1\n(A) pa\n(2) p2 earlier due:2026-05-01\n";
+        let tasks = crate::todo::parse_file(raw);
+        let mut idxs: Vec<usize> = (0..tasks.len()).collect();
+        idxs.sort_by(cmp_priority(&tasks));
+        let ordered: Vec<&str> = idxs.iter().map(|&i| tasks[i].raw.as_str()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "(1) p1",
+                "(2) p2 earlier due:2026-05-01",
+                "(2) p2 due:2026-05-03",
+                "(9) p9",
+                "(A) pa",
+                "plain",
+                "(W) waiting",
+            ]
+        );
+    }
+
+    #[test]
+    fn due_sort_orders_priority_within_due_buckets() {
+        let raw = "plain overdue due:2026-05-04\n\
+                   (9) priority overdue due:2026-05-01\n\
+                   plain today due:2026-05-06\n\
+                   (A) priority today due:2026-05-06\n\
+                   plain this week due:2026-05-07\n\
+                   (1) priority this week due:2026-05-08\n\
+                   plain no due\n\
+                   (2) priority no due\n\
+                   (W) waiting today due:2026-05-06\n";
+        let tasks = crate::todo::parse_file(raw);
+        let mut idxs: Vec<usize> = (0..tasks.len()).collect();
+        idxs.sort_by(cmp_due(&tasks, "2026-05-06"));
+        let ordered: Vec<&str> = idxs.iter().map(|&i| tasks[i].raw.as_str()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "(9) priority overdue due:2026-05-01",
+                "plain overdue due:2026-05-04",
+                "(A) priority today due:2026-05-06",
+                "plain today due:2026-05-06",
+                "(1) priority this week due:2026-05-08",
+                "plain this week due:2026-05-07",
+                "(2) priority no due",
+                "plain no due",
+                "(W) waiting today due:2026-05-06",
+            ]
+        );
     }
 }

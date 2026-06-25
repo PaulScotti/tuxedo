@@ -76,6 +76,12 @@ pub fn task_object(n: usize, t: &Task, out: &mut String) {
     out.push(',');
     opt(out, "rec", &t.rec);
     out.push(',');
+    opt(out, "l", &t.length);
+    out.push(',');
+    esc("length_minutes", out);
+    out.push(':');
+    out.push_str(&t.length_minutes().to_string());
+    out.push(',');
     opt(out, "t", &t.threshold);
     out.push('}');
 }

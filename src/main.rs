@@ -5,7 +5,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
 
 use std::io::Write;
 
@@ -108,7 +112,14 @@ fn main() -> Result<()> {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let title = ui::title::terminal_title(&path, home.as_deref(), ui::title::DEFAULT_BUDGET);
     let _ = crossterm::execute!(io::stdout(), crossterm::terminal::SetTitle(title));
+    let mouse_capture = mouse_capture_enabled();
+    if mouse_capture {
+        let _ = crossterm::execute!(io::stdout(), EnableMouseCapture);
+    }
     let result = run(terminal, &mut app_state, &keybinds);
+    if mouse_capture {
+        let _ = crossterm::execute!(io::stdout(), DisableMouseCapture);
+    }
     ratatui::restore();
     // Clear the title on exit so the shell retitles on its next prompt rather
     // than leaving `tuxedo …` behind.
@@ -122,6 +133,19 @@ fn main() -> Result<()> {
         eprintln!("tuxedo: {}", app_state.file_path.display());
     }
     result
+}
+
+fn mouse_capture_enabled() -> bool {
+    std::env::var("TUXEDO_MOUSE_CAPTURE")
+        .ok()
+        .is_some_and(|v| matches_bool_on(&v))
+}
+
+fn matches_bool_on(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 fn print_usage() {
@@ -142,7 +166,7 @@ fn print_usage() {
     println!("  append, app N TEXT...     append text to task N");
     println!("  prepend, prep N TEXT...   prepend text to task N");
     println!("  replace N TEXT...         replace task N");
-    println!("  pri, p N PRIORITY         set priority A-Z on task N");
+    println!("  pri, p N PRIORITY         set priority 1-9 or A-Z on task N");
     println!("  depri, dp N...            remove priority from task N");
     println!("  done, do N...             mark task N complete");
     println!("  del, rm N [TERM]          delete task N (prompts; -f to force), or remove TERM");
@@ -186,6 +210,12 @@ fn run(mut terminal: DefaultTerminal, app: &mut App, keybinds: &KeyBindings) -> 
         if app.poll_update_check() {
             dirty = true;
         }
+        // Pick up explicit Google Calendar sync completion. The sync itself
+        // runs off-thread so pressing `C` can paint a progress indicator
+        // immediately instead of freezing until Google replies.
+        if app.poll_gcal_sync() {
+            dirty = true;
+        }
         if dirty {
             // Extract URL runs from the completed frame before the borrow on
             // terminal ends, then write the OSC 8 overlay directly to the
@@ -210,6 +240,18 @@ fn run(mut terminal: DefaultTerminal, app: &mut App, keybinds: &KeyBindings) -> 
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     handle_key(app, key, keybinds);
                     dirty = true;
+                }
+                Event::Mouse(mouse) => {
+                    let size = terminal.size()?;
+                    let area = Rect {
+                        x: 0,
+                        y: 0,
+                        width: size.width,
+                        height: size.height,
+                    };
+                    if handle_mouse(app, mouse, area) {
+                        dirty = true;
+                    }
                 }
                 // A terminal resize must trigger an immediate redraw;
                 // otherwise the screen stays stale until the next keystroke.
@@ -269,6 +311,289 @@ fn handle_key(app: &mut App, key: KeyEvent, keybinds: &KeyBindings) {
         Mode::Welcome => handle_welcome(app, key),
         Mode::Normal | Mode::Visual => handle_normal(app, key, keybinds),
     }
+}
+
+fn handle_mouse(app: &mut App, mouse: MouseEvent, screen: Rect) -> bool {
+    let actionable = matches!(
+        mouse.kind,
+        MouseEventKind::Down(MouseButton::Left)
+            | MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+    );
+    if !actionable {
+        return false;
+    }
+
+    if !app.check_external_changes() {
+        return true;
+    }
+
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            handle_click(app, mouse.column, mouse.row, screen)
+        }
+        MouseEventKind::ScrollUp => handle_scroll(app, false),
+        MouseEventKind::ScrollDown => handle_scroll(app, true),
+        _ => false,
+    }
+}
+
+fn handle_scroll(app: &mut App, down: bool) -> bool {
+    match app.mode {
+        Mode::CommandPalette => {
+            app.command_palette.step(if down { 1 } else { -1 });
+            true
+        }
+        Mode::PickTheme => {
+            app.pick_theme_step(down);
+            true
+        }
+        Mode::Insert => match app.draft.overlay().map(|o| o.kind()) {
+            Some(OverlayKind::SlashMenu) => {
+                app.slash_step(down);
+                true
+            }
+            Some(OverlayKind::Calendar) => {
+                app.calendar_move(0, if down { 1 } else { -1 });
+                true
+            }
+            Some(OverlayKind::RecurrenceBuilder) => {
+                app.recurrence_adjust(if down { 1 } else { -1 });
+                true
+            }
+            Some(OverlayKind::PriorityChooser) => {
+                app.priority_step(down);
+                true
+            }
+            None if app.autocomplete_visible() => {
+                app.autocomplete_step(down);
+                true
+            }
+            _ => false,
+        },
+        Mode::PromptProject | Mode::PromptContext if app.autocomplete_visible() => {
+            app.autocomplete_step(down);
+            true
+        }
+        Mode::PickProject | Mode::PickContext | Mode::PickSavedFilter => {
+            app.pick_step(down);
+            true
+        }
+        Mode::Search | Mode::Normal | Mode::Visual => {
+            let len = app.visible_indices().len();
+            if len == 0 {
+                return false;
+            }
+            if down {
+                app.cursor = (app.cursor + 3).min(len - 1);
+            } else {
+                app.cursor = app.cursor.saturating_sub(3);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn handle_click(app: &mut App, x: u16, y: u16, screen: Rect) -> bool {
+    match app.mode {
+        Mode::Welcome => handle_welcome_click(app, x, y, screen),
+        Mode::Share => {
+            app.mode = Mode::Normal;
+            true
+        }
+        Mode::Help => {
+            app.mode = Mode::Normal;
+            true
+        }
+        Mode::Settings => handle_settings_click(app, x, y, screen),
+        Mode::CommandPalette => handle_command_palette_click(app, x, y, screen),
+        Mode::PickTheme => handle_theme_picker_click(app, x, y, screen),
+        Mode::Insert => handle_insert_click(app, x, y, screen),
+        Mode::PromptProject | Mode::PromptContext | Mode::PromptSaveFilter => {
+            handle_prompt_click(app, x, y, screen)
+        }
+        Mode::Normal
+        | Mode::Visual
+        | Mode::PickProject
+        | Mode::PickContext
+        | Mode::PickSavedFilter
+        | Mode::Search => handle_main_click(app, x, y, screen),
+    }
+}
+
+fn handle_main_click(app: &mut App, x: u16, y: u16, screen: Rect) -> bool {
+    let areas = ui::frame_areas(screen, app);
+    if let Some(left) = areas.left
+        && let Some(hit) = ui::filters::hit_test(left, app, x, y)
+    {
+        apply_filter_hit(app, hit);
+        return true;
+    }
+
+    if !ui::contains(areas.center, x, y) {
+        return false;
+    }
+    let hit = match app.view() {
+        View::List => ui::list::hit_cursor(areas.center, app, x, y),
+        View::Archive => ui::archive::hit_cursor(areas.center, app, x, y),
+    };
+    if let Some(cursor) = hit {
+        app.cursor = cursor;
+        app.clamp_cursor();
+        return true;
+    }
+    false
+}
+
+fn apply_filter_hit(app: &mut App, hit: ui::filters::FilterHit) {
+    if app.view() != View::List {
+        app.set_view(View::List);
+    }
+    match hit {
+        ui::filters::FilterHit::Project(name) => {
+            if app.filter().project.as_deref() == Some(name.as_str()) {
+                app.set_project_filter(None);
+            } else {
+                app.set_project_filter(Some(name));
+            }
+            app.mode = Mode::Normal;
+        }
+        ui::filters::FilterHit::Context(name) => {
+            if app.filter().context.as_deref() == Some(name.as_str()) {
+                app.set_context_filter(None);
+            } else {
+                app.set_context_filter(Some(name));
+            }
+            app.mode = Mode::Normal;
+        }
+        ui::filters::FilterHit::Saved { query, .. } => {
+            if app.filter().search == query {
+                app.clear_search();
+            } else {
+                app.set_search(query);
+            }
+            app.mode = Mode::Normal;
+        }
+    }
+}
+
+fn handle_settings_click(app: &mut App, x: u16, y: u16, screen: Rect) -> bool {
+    let areas = ui::frame_areas(screen, app);
+    let Some(hit) = ui::settings::hit_test(areas.body, x, y) else {
+        app.mode = Mode::Normal;
+        return true;
+    };
+    match hit {
+        ui::settings::SettingsHit::Theme => apply_action(app, Action::OpenThemePicker),
+        ui::settings::SettingsHit::Density => apply_action(app, Action::CycleDensity),
+        ui::settings::SettingsHit::LineNumbers => apply_action(app, Action::ToggleLineNum),
+        ui::settings::SettingsHit::StatusBar => {
+            app.prefs.layout.status_bar = !app.prefs.layout.status_bar;
+            app.save_prefs();
+        }
+        ui::settings::SettingsHit::FilterSidebar => apply_action(app, Action::ToggleLeftPane),
+        ui::settings::SettingsHit::DetailSidebar => apply_action(app, Action::ToggleRightPane),
+        ui::settings::SettingsHit::ShowDone => apply_action(app, Action::ToggleShowDone),
+        ui::settings::SettingsHit::ShowFuture => apply_action(app, Action::ToggleShowFuture),
+        ui::settings::SettingsHit::DefaultSort => apply_action(app, Action::CycleSort),
+        ui::settings::SettingsHit::Help => app.mode = Mode::Help,
+    }
+    true
+}
+
+fn handle_command_palette_click(app: &mut App, x: u16, y: u16, screen: Rect) -> bool {
+    let area = ui::palette_rect(screen);
+    if let Some(idx) = ui::command_palette::hit_index(area, app, x, y) {
+        app.command_palette.select(idx);
+        accept_command_palette(app);
+        return true;
+    }
+    if !ui::contains(area, x, y) {
+        app.mode = app.command_palette.take_prior();
+        return true;
+    }
+    false
+}
+
+fn handle_theme_picker_click(app: &mut App, x: u16, y: u16, screen: Rect) -> bool {
+    let area = ui::palette_rect(screen);
+    if let Some(idx) = ui::theme_picker::hit_index(area, x, y) {
+        app.prefs.set_theme_idx(idx);
+        app.pick_theme_accept();
+        return true;
+    }
+    if !ui::contains(area, x, y) {
+        app.pick_theme_cancel();
+        return true;
+    }
+    false
+}
+
+fn handle_welcome_click(app: &mut App, x: u16, y: u16, screen: Rect) -> bool {
+    let area = ui::welcome_rect(screen);
+    let Some(choice) = ui::welcome::hit_choice(area, x, y) else {
+        return false;
+    };
+    handle_welcome(
+        app,
+        KeyEvent::new(KeyCode::Char(choice), KeyModifiers::NONE),
+    );
+    true
+}
+
+fn handle_insert_click(app: &mut App, x: u16, y: u16, screen: Rect) -> bool {
+    let areas = ui::frame_areas(screen, app);
+    let dlg = ui::insert_dialog_rect(screen, areas.center);
+    let Some(hit) = ui::dialog::hit_insert(dlg, screen, app, x, y) else {
+        return false;
+    };
+    apply_dialog_hit(app, hit)
+}
+
+fn handle_prompt_click(app: &mut App, x: u16, y: u16, screen: Rect) -> bool {
+    let dlg = ui::prompt_rect(screen);
+    let Some(hit) = ui::dialog::hit_prompt(dlg, screen, app, x, y) else {
+        return false;
+    };
+    apply_dialog_hit(app, hit)
+}
+
+fn apply_dialog_hit(app: &mut App, hit: ui::dialog::DialogHit) -> bool {
+    match hit {
+        ui::dialog::DialogHit::DraftCursor(byte) => {
+            app.draft_move_to(byte);
+        }
+        ui::dialog::DialogHit::Autocomplete(idx) => {
+            app.autocomplete_select(idx);
+            app.autocomplete_accept();
+        }
+        ui::dialog::DialogHit::Slash(idx) => {
+            app.slash_select(idx);
+            app.slash_accept();
+        }
+        ui::dialog::DialogHit::CalendarDay(date) => {
+            app.calendar_focus(date);
+            app.calendar_accept();
+        }
+        ui::dialog::DialogHit::CalendarPrevMonth => app.calendar_add_months(-1),
+        ui::dialog::DialogHit::CalendarNextMonth => app.calendar_add_months(1),
+        ui::dialog::DialogHit::CalendarToday => app.calendar_set_relative(0),
+        ui::dialog::DialogHit::CalendarTomorrow => app.calendar_set_relative(1),
+        ui::dialog::DialogHit::CalendarWeek => app.calendar_set_relative(7),
+        ui::dialog::DialogHit::CalendarMonth => app.calendar_add_months(1),
+        ui::dialog::DialogHit::CalendarClear => app.calendar_clear(),
+        ui::dialog::DialogHit::RecurrenceField(field) => app.recurrence_focus_field(field),
+        ui::dialog::DialogHit::RecurrenceUnit(unit) => app.recurrence_set_unit(unit),
+        ui::dialog::DialogHit::RecurrenceStrict(strict) => app.recurrence_set_strict(strict),
+        ui::dialog::DialogHit::RecurrenceAccept => app.recurrence_accept(),
+        ui::dialog::DialogHit::RecurrenceCancel => app.recurrence_cancel(),
+        ui::dialog::DialogHit::Priority(idx) => {
+            app.priority_select(idx);
+            app.priority_accept();
+        }
+    }
+    true
 }
 
 /// First-run welcome prompt. `c` creates `./todo.txt` (the App's current
@@ -413,8 +738,14 @@ fn handle_insert(app: &mut App, key: KeyEvent) {
             return;
         }
         Some(OverlayKind::RecurrenceBuilder) => {
-            handle_insert_rec_builder(app, key);
-            return;
+            if app.recurrence_builder_auto_triggered() {
+                if handle_insert_rec_builder_auto(app, key) {
+                    return;
+                }
+            } else {
+                handle_insert_rec_builder(app, key);
+                return;
+            }
         }
         Some(OverlayKind::PriorityChooser) => {
             handle_insert_priority(app, key);
@@ -488,6 +819,9 @@ fn handle_insert(app: &mut App, key: KeyEvent) {
                     _ => {}
                 }
             }
+            if app.recurrence_builder_auto_triggered() {
+                app.recurrence_builder_revalidate();
+            }
         }
     }
 }
@@ -557,6 +891,32 @@ fn handle_insert_rec_builder(app: &mut App, key: KeyEvent) {
         KeyCode::Enter => app.recurrence_accept(),
         KeyCode::Esc => app.recurrence_cancel(),
         _ => {}
+    }
+}
+
+fn handle_insert_rec_builder_auto(app: &mut App, key: KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Up => {
+            app.recurrence_focus(-1);
+            true
+        }
+        KeyCode::Down => {
+            app.recurrence_focus(1);
+            true
+        }
+        KeyCode::Enter if !app.recurrence_anchor_has_value() => {
+            app.recurrence_accept();
+            true
+        }
+        KeyCode::Enter => {
+            app.recurrence_cancel();
+            false
+        }
+        KeyCode::Esc => {
+            app.recurrence_cancel();
+            true
+        }
+        _ => false,
     }
 }
 
@@ -639,16 +999,7 @@ fn handle_command_palette(app: &mut App, key: KeyEvent) {
             return;
         }
         KeyCode::Enter => {
-            let chosen = app.command_palette.current_action();
-            // Restore the prior mode (Normal or Visual) *before* dispatching
-            // so visual-aware actions (ToggleComplete, Delete, ToggleSelected)
-            // see the selection. The dispatched action may then set its own
-            // mode (BeginAdd → Insert, etc.); we don't stomp it after.
-            app.mode = app.command_palette.take_prior();
-            app.draft_clear();
-            if let Some(action) = chosen {
-                apply_action(app, action);
-            }
+            accept_command_palette(app);
             return;
         }
         KeyCode::Down => {
@@ -673,6 +1024,19 @@ fn handle_command_palette(app: &mut App, key: KeyEvent) {
         // `refresh` resets the cursor when the needle actually changes; a
         // same-needle call (e.g. typed-and-deleted character) is a no-op.
         app.command_palette.refresh(app.draft.text());
+    }
+}
+
+fn accept_command_palette(app: &mut App) {
+    let chosen = app.command_palette.current_action();
+    // Restore the prior mode (Normal or Visual) *before* dispatching
+    // so visual-aware actions (ToggleComplete, Delete, ToggleSelected)
+    // see the selection. The dispatched action may then set its own
+    // mode (BeginAdd -> Insert, etc.); we don't stomp it after.
+    app.mode = app.command_palette.take_prior();
+    app.draft_clear();
+    if let Some(action) = chosen {
+        apply_action(app, action);
     }
 }
 
@@ -745,15 +1109,25 @@ fn handle_prompt(app: &mut App, key: KeyEvent) {
 // library lets the command palette enumerate every variant without pulling
 // main.rs into the dependency graph.
 
-/// Map a single keystroke to an `Action`. Returns `None` when the keystroke
-/// is the *first* press of a chord (e.g. `g` of `gg`) or unknown — in both
-/// cases there is no immediate behavior to apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NormalCommand {
+    Action(Action),
+    SetPriority(char),
+}
+
+/// Map a single keystroke to a normal-mode command. Returns `None` when the
+/// keystroke is the *first* press of a chord (e.g. `g` of `gg`) or unknown —
+/// in both cases there is no immediate behavior to apply.
 ///
 /// Mutates the chord state because chord progress is part of interpreting
 /// the key, not a separate concern.
-fn resolve_normal_key(app: &mut App, key: KeyEvent, keybinds: &KeyBindings) -> Option<Action> {
+fn resolve_normal_key(
+    app: &mut App,
+    key: KeyEvent,
+    keybinds: &KeyBindings,
+) -> Option<NormalCommand> {
     match keybinds.resolve_normal(key, &mut app.chord) {
-        Some(ResolvedKey::Action(action)) => return Some(action),
+        Some(ResolvedKey::Action(action)) => return Some(NormalCommand::Action(action)),
         Some(ResolvedKey::Pending) => return None,
         None => {}
     }
@@ -761,83 +1135,86 @@ fn resolve_normal_key(app: &mut App, key: KeyEvent, keybinds: &KeyBindings) -> O
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     if ctrl {
         return match key.code {
-            KeyCode::Char('d') => Some(Action::HalfPageDown),
-            KeyCode::Char('u') => Some(Action::HalfPageUp),
-            KeyCode::Char('p') => Some(Action::OpenCommandPalette),
+            KeyCode::Char('d') => Some(NormalCommand::Action(Action::HalfPageDown)),
+            KeyCode::Char('u') => Some(NormalCommand::Action(Action::HalfPageUp)),
+            KeyCode::Char('p') => Some(NormalCommand::Action(Action::OpenCommandPalette)),
             _ => None,
         };
     }
     Some(match key.code {
-        KeyCode::Char('q') => Action::Quit,
-        KeyCode::Char('j') | KeyCode::Down => Action::CursorDown,
-        KeyCode::Char('k') | KeyCode::Up => Action::CursorUp,
-        KeyCode::Char('G') => Action::CursorBottom,
+        KeyCode::Char(c @ '1'..='9') => return Some(NormalCommand::SetPriority(c)),
+        KeyCode::Char('W') => return Some(NormalCommand::SetPriority('W')),
+        KeyCode::Char('q') => NormalCommand::Action(Action::Quit),
+        KeyCode::Char('j') | KeyCode::Down => NormalCommand::Action(Action::CursorDown),
+        KeyCode::Char('k') | KeyCode::Up => NormalCommand::Action(Action::CursorUp),
+        KeyCode::Char('G') => NormalCommand::Action(Action::CursorBottom),
         // First 'g' arms the chord; second 'g' fires CursorTop.
-        KeyCode::Char('g') if app.chord.toggle('g') => Action::CursorTop,
-        KeyCode::Char('n') => Action::BeginAdd,
-        KeyCode::Char('r') => Action::Reschedule,
-        KeyCode::Char('a') => Action::ToggleArchiveView,
-        KeyCode::Char('l') => Action::GoList,
-        KeyCode::Char('e') => Action::BeginEdit,
-        KeyCode::Char('i') => Action::BeginEditInsert,
-        KeyCode::Char('x') => Action::ToggleComplete,
+        KeyCode::Char('g') if app.chord.toggle('g') => NormalCommand::Action(Action::CursorTop),
+        KeyCode::Char('n') => NormalCommand::Action(Action::BeginAdd),
+        KeyCode::Char('r') => NormalCommand::Action(Action::Reschedule),
+        KeyCode::Char('a') => NormalCommand::Action(Action::ToggleArchiveView),
+        KeyCode::Char('l') => NormalCommand::Action(Action::GoList),
+        KeyCode::Char('e') => NormalCommand::Action(Action::BeginEdit),
+        KeyCode::Char('i') => NormalCommand::Action(Action::BeginEditInsert),
+        KeyCode::Char('x') => NormalCommand::Action(Action::ToggleComplete),
         // 'dd' chord. First press arms; second fires.
-        KeyCode::Char('d') if app.chord.toggle('d') => Action::Delete,
+        KeyCode::Char('d') if app.chord.toggle('d') => NormalCommand::Action(Action::Delete),
         // 'yy' chord copies the whole line; 'yb' (after 'y' is armed) copies
         // the body only. Plain 'y' just arms the leader.
-        KeyCode::Char('y') if app.chord.toggle('y') => Action::CopyLine,
-        KeyCode::Char('b') if app.chord.consume('y') => Action::CopyBody,
+        KeyCode::Char('y') if app.chord.toggle('y') => NormalCommand::Action(Action::CopyLine),
+        KeyCode::Char('b') if app.chord.consume('y') => NormalCommand::Action(Action::CopyBody),
         KeyCode::Char('p') => {
             // After 'f' arms, 'fp' opens the project picker. Otherwise plain
             // 'p' cycles priority.
             if app.chord.consume('f') {
-                Action::PickProject
+                NormalCommand::Action(Action::PickProject)
             } else {
-                Action::CyclePriority
+                NormalCommand::Action(Action::CyclePriority)
             }
         }
         KeyCode::Char('c') => {
             if app.chord.consume('f') {
-                Action::PickContext
+                NormalCommand::Action(Action::PickContext)
             } else {
-                Action::BeginPromptContext
+                NormalCommand::Action(Action::BeginPromptContext)
             }
         }
-        KeyCode::Char('/') => Action::BeginSearch,
-        KeyCode::Char('?') => Action::OpenHelp,
-        KeyCode::Char(',') => Action::OpenSettings,
-        KeyCode::Char(':') => Action::OpenCommandPalette,
-        KeyCode::Char('u') => Action::Undo,
-        KeyCode::Char('v') => Action::ToggleVisual,
-        KeyCode::Char(' ') => Action::ToggleSelected,
-        KeyCode::Char('A') => Action::ArchiveCompleted,
+        KeyCode::Char('/') => NormalCommand::Action(Action::BeginSearch),
+        KeyCode::Char('?') => NormalCommand::Action(Action::OpenHelp),
+        KeyCode::Char(',') => NormalCommand::Action(Action::OpenSettings),
+        KeyCode::Char(':') => NormalCommand::Action(Action::OpenCommandPalette),
+        KeyCode::Char('u') => NormalCommand::Action(Action::Undo),
+        KeyCode::Char('v') => NormalCommand::Action(Action::ToggleVisual),
+        KeyCode::Char(' ') => NormalCommand::Action(Action::ToggleSelected),
+        KeyCode::Char('A') => NormalCommand::Action(Action::ArchiveCompleted),
         // First 'f' arms the leader; a second 'f' (`ff`) opens the saved-
         // search picker. Mirrors the `fp`/`fc` pattern below.
         KeyCode::Char('f') => {
             if app.chord.consume('f') {
-                Action::PickSavedFilter
+                NormalCommand::Action(Action::PickSavedFilter)
             } else {
-                Action::ArmF
+                NormalCommand::Action(Action::ArmF)
             }
         }
         KeyCode::Char('s') => {
             // `fs` saves the active search; plain 's' opens the share QR.
             if app.chord.consume('f') {
-                Action::SaveCurrentFilter
+                NormalCommand::Action(Action::SaveCurrentFilter)
             } else {
-                Action::OpenShare
+                NormalCommand::Action(Action::OpenShare)
             }
         }
-        KeyCode::Char('S') => Action::CycleSort,
-        KeyCode::Char('+') => Action::BeginPromptProject,
-        KeyCode::Char('[') => Action::ToggleLeftPane,
-        KeyCode::Char(']') => Action::ToggleRightPane,
-        KeyCode::Char('T') => Action::OpenThemePicker,
-        KeyCode::Char('D') => Action::CycleDensity,
-        KeyCode::Char('L') => Action::ToggleLineNum,
-        KeyCode::Char('H') => Action::ToggleShowDone,
-        KeyCode::Char('F') => Action::ToggleShowFuture,
-        KeyCode::Esc => Action::EscapeStack,
+        KeyCode::Char('S') => NormalCommand::Action(Action::CycleSort),
+        KeyCode::Char('+') => NormalCommand::Action(Action::BeginPromptProject),
+        KeyCode::Char('[') => NormalCommand::Action(Action::ToggleLeftPane),
+        KeyCode::Char(']') => NormalCommand::Action(Action::ToggleRightPane),
+        KeyCode::Char('T') => NormalCommand::Action(Action::OpenThemePicker),
+        KeyCode::Char('D') => NormalCommand::Action(Action::CycleDensity),
+        KeyCode::Char('L') => NormalCommand::Action(Action::ToggleLineNum),
+        KeyCode::Char('H') => NormalCommand::Action(Action::ToggleShowDone),
+        KeyCode::Char('F') => NormalCommand::Action(Action::ToggleShowFuture),
+        KeyCode::Char('C') => NormalCommand::Action(Action::SyncCalendar),
+        KeyCode::Esc => NormalCommand::Action(Action::EscapeStack),
         _ => return None,
     })
 }
@@ -1044,6 +1421,7 @@ fn apply_action(app: &mut App, action: Action) {
         }
         Action::CopyLine => copy_current_task(app, false),
         Action::CopyBody => copy_current_task(app, true),
+        Action::SyncCalendar => app.sync_gcal_now(),
         Action::OpenShare => match app.ensure_share_started() {
             Ok(_) => {
                 app.mode = Mode::Share;
@@ -1092,8 +1470,17 @@ fn apply_action(app: &mut App, action: Action) {
 }
 
 fn handle_normal(app: &mut App, key: KeyEvent, keybinds: &KeyBindings) {
-    if let Some(action) = resolve_normal_key(app, key, keybinds) {
-        apply_action(app, action);
+    if let Some(command) = resolve_normal_key(app, key, keybinds) {
+        match command {
+            NormalCommand::Action(action) => apply_action(app, action),
+            NormalCommand::SetPriority(priority) => {
+                if app.view() == View::Archive {
+                    app.flash("read-only in archive");
+                } else if let Some(abs) = app.cur_abs() {
+                    app.set_priority(abs, priority);
+                }
+            }
+        }
     }
     app.clamp_cursor();
 }
@@ -1117,7 +1504,8 @@ fn copy_current_task(app: &mut App, body_only: bool) {
 mod tests {
     use super::*;
     use chrono::NaiveDate;
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+    use tuxedo::app::{Density, Sort};
     use tuxedo::config::Config;
 
     fn key(c: char) -> KeyEvent {
@@ -1128,8 +1516,12 @@ mod tests {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
 
-    fn resolve(app: &mut App, key: KeyEvent) -> Option<Action> {
+    fn resolve(app: &mut App, key: KeyEvent) -> Option<NormalCommand> {
         resolve_normal_key(app, key, &KeyBindings::default())
+    }
+
+    fn cmd(action: Action) -> NormalCommand {
+        NormalCommand::Action(action)
     }
 
     fn welcome_app(name: &str) -> (App, std::path::PathBuf) {
@@ -1204,6 +1596,25 @@ mod tests {
         )
     }
 
+    fn build_app_with_body(body: &str) -> App {
+        let path = std::env::temp_dir().join(format!(
+            "tuxedo-mouse-{}-{:?}.txt",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::write(&path, body);
+        App::new(path, body.into(), "2026-05-07".into(), Config::default())
+    }
+
+    fn screen() -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 32,
+        }
+    }
+
     fn build_app_with_due() -> App {
         let path = std::env::temp_dir().join(format!(
             "tuxedo-bindings-{}-{:?}.txt",
@@ -1222,14 +1633,36 @@ mod tests {
     #[test]
     fn plain_keys_resolve_to_their_actions() {
         let mut app = build_app();
-        assert_eq!(resolve(&mut app, key('q')), Some(Action::Quit));
-        assert_eq!(resolve(&mut app, key('j')), Some(Action::CursorDown),);
-        assert_eq!(resolve(&mut app, key('?')), Some(Action::OpenHelp));
-        assert_eq!(resolve(&mut app, ctrl('d')), Some(Action::HalfPageDown),);
-        assert_eq!(resolve(&mut app, key('n')), Some(Action::BeginAdd),);
-        assert_eq!(resolve(&mut app, key('a')), Some(Action::ToggleArchiveView),);
-        assert_eq!(resolve(&mut app, key('A')), Some(Action::ArchiveCompleted),);
-        assert_eq!(resolve(&mut app, key('S')), Some(Action::CycleSort),);
+        assert_eq!(resolve(&mut app, key('q')), Some(cmd(Action::Quit)));
+        assert_eq!(resolve(&mut app, key('j')), Some(cmd(Action::CursorDown)),);
+        assert_eq!(resolve(&mut app, key('?')), Some(cmd(Action::OpenHelp)));
+        assert_eq!(
+            resolve(&mut app, ctrl('d')),
+            Some(cmd(Action::HalfPageDown)),
+        );
+        assert_eq!(resolve(&mut app, key('n')), Some(cmd(Action::BeginAdd)),);
+        assert_eq!(
+            resolve(&mut app, key('a')),
+            Some(cmd(Action::ToggleArchiveView)),
+        );
+        assert_eq!(
+            resolve(&mut app, key('A')),
+            Some(cmd(Action::ArchiveCompleted)),
+        );
+        assert_eq!(resolve(&mut app, key('S')), Some(cmd(Action::CycleSort)),);
+        assert_eq!(resolve(&mut app, key('C')), Some(cmd(Action::SyncCalendar)),);
+    }
+
+    #[test]
+    fn mouse_capture_env_accepts_only_explicit_on_values() {
+        assert!(matches_bool_on("1"));
+        assert!(matches_bool_on("true"));
+        assert!(matches_bool_on("YES"));
+        assert!(matches_bool_on(" on "));
+        assert!(!matches_bool_on(""));
+        assert!(!matches_bool_on("0"));
+        assert!(!matches_bool_on("false"));
+        assert!(!matches_bool_on("anything"));
     }
 
     #[test]
@@ -1238,31 +1671,31 @@ mod tests {
         let keybinds = KeyBindings::parse("[normal]\nopen_help = \"q\"\n");
         assert_eq!(
             resolve_normal_key(&mut app, key('q'), &keybinds),
-            Some(Action::OpenHelp)
+            Some(cmd(Action::OpenHelp))
         );
         assert_eq!(
             resolve_normal_key(&mut app, ctrl('d'), &keybinds),
-            Some(Action::HalfPageDown),
+            Some(cmd(Action::HalfPageDown)),
         );
         assert_eq!(
             resolve_normal_key(&mut app, key('n'), &keybinds),
-            Some(Action::BeginAdd),
+            Some(cmd(Action::BeginAdd)),
         );
         assert_eq!(
             resolve_normal_key(&mut app, key('r'), &keybinds),
-            Some(Action::Reschedule),
+            Some(cmd(Action::Reschedule)),
         );
         assert_eq!(
             resolve_normal_key(&mut app, key('a'), &keybinds),
-            Some(Action::ToggleArchiveView),
+            Some(cmd(Action::ToggleArchiveView)),
         );
         assert_eq!(
             resolve_normal_key(&mut app, key('A'), &keybinds),
-            Some(Action::ArchiveCompleted),
+            Some(cmd(Action::ArchiveCompleted)),
         );
         assert_eq!(
             resolve_normal_key(&mut app, key('S'), &keybinds),
-            Some(Action::CycleSort),
+            Some(cmd(Action::CycleSort)),
         );
     }
 
@@ -1304,23 +1737,86 @@ mod tests {
         // First 'g' arms the chord but produces no action.
         assert_eq!(resolve(&mut app, key('g')), None);
         // Second 'g' fires.
-        assert_eq!(resolve(&mut app, key('g')), Some(Action::CursorTop));
+        assert_eq!(resolve(&mut app, key('g')), Some(cmd(Action::CursorTop)));
     }
 
     #[test]
     fn fp_chord_routes_to_pick_project() {
         let mut app = build_app();
         // 'f' arms the leader.
-        assert_eq!(resolve(&mut app, key('f')), Some(Action::ArmF));
+        assert_eq!(resolve(&mut app, key('f')), Some(cmd(Action::ArmF)));
         apply_action(&mut app, Action::ArmF);
         // 'p' after armed 'f' picks project, not cycles priority.
-        assert_eq!(resolve(&mut app, key('p')), Some(Action::PickProject));
+        assert_eq!(resolve(&mut app, key('p')), Some(cmd(Action::PickProject)));
     }
 
     #[test]
     fn p_without_chord_cycles_priority() {
         let mut app = build_app();
-        assert_eq!(resolve(&mut app, key('p')), Some(Action::CyclePriority),);
+        assert_eq!(
+            resolve(&mut app, key('p')),
+            Some(cmd(Action::CyclePriority)),
+        );
+    }
+
+    #[test]
+    fn number_key_resolves_to_numeric_priority() {
+        let mut app = build_app();
+        assert_eq!(
+            resolve(&mut app, key('1')),
+            Some(NormalCommand::SetPriority('1'))
+        );
+        assert_eq!(
+            resolve(&mut app, key('9')),
+            Some(NormalCommand::SetPriority('9'))
+        );
+        assert_eq!(
+            resolve(&mut app, key('W')),
+            Some(NormalCommand::SetPriority('W'))
+        );
+    }
+
+    #[test]
+    fn number_key_sets_priority_on_highlighted_task() {
+        let mut app = build_app_with_body("alpha\nbeta\ngamma\n");
+        app.prefs.sort = Sort::Due;
+        app.recompute_visible();
+        app.cursor = 1;
+
+        handle_normal(&mut app, key('2'), &KeyBindings::default());
+
+        assert_eq!(app.prefs.sort, Sort::Due);
+        assert_eq!(app.tasks()[1].priority, Some('2'));
+        assert_eq!(app.tasks()[1].raw, "(2) beta");
+        assert_eq!(app.visible_indices(), &[1, 0, 2]);
+        assert_eq!(app.cursor, 0);
+    }
+
+    #[test]
+    fn w_key_sets_waiting_priority_at_bottom_of_due_sort() {
+        let mut app = build_app_with_body("alpha due:2026-05-06\nbeta due:2026-05-06\ngamma\n");
+        app.prefs.sort = Sort::Due;
+        app.recompute_visible();
+        app.cursor = 0;
+
+        handle_normal(&mut app, key('W'), &KeyBindings::default());
+
+        assert_eq!(app.prefs.sort, Sort::Due);
+        assert_eq!(app.tasks()[0].priority, Some('W'));
+        assert_eq!(app.tasks()[0].raw, "(W) alpha due:2026-05-06");
+        assert_eq!(app.visible_indices(), &[1, 2, 0]);
+        assert_eq!(app.cursor, 2);
+    }
+
+    #[test]
+    fn custom_number_key_binding_overrides_numeric_priority() {
+        let mut app = build_app_with_body("alpha\n");
+        let keybinds = KeyBindings::parse("[normal]\nopen_help = \"1\"\n");
+
+        handle_normal(&mut app, key('1'), &keybinds);
+
+        assert_eq!(app.mode, Mode::Help);
+        assert_eq!(app.tasks()[0].priority, None);
     }
 
     #[test]
@@ -1336,7 +1832,7 @@ mod tests {
         // First 'y' arms the chord but produces no action.
         assert_eq!(resolve(&mut app, key('y')), None);
         // Second 'y' fires the line copy.
-        assert_eq!(resolve(&mut app, key('y')), Some(Action::CopyLine));
+        assert_eq!(resolve(&mut app, key('y')), Some(cmd(Action::CopyLine)));
     }
 
     #[test]
@@ -1345,7 +1841,7 @@ mod tests {
         // 'y' arms the leader without firing.
         assert_eq!(resolve(&mut app, key('y')), None);
         // 'b' after armed 'y' copies the body.
-        assert_eq!(resolve(&mut app, key('b')), Some(Action::CopyBody));
+        assert_eq!(resolve(&mut app, key('b')), Some(cmd(Action::CopyBody)));
     }
 
     #[test]
@@ -1367,6 +1863,149 @@ mod tests {
         assert_eq!(app.cursor, 0);
         apply_action(&mut app, Action::CursorUp);
         assert_eq!(app.cursor, 0);
+    }
+
+    #[test]
+    fn mouse_click_project_sidebar_applies_and_clears_filter() {
+        let mut app = build_app_with_body("alpha +work\nbeta +home\ngamma +work\n");
+        app.prefs.density = Density::Compact;
+
+        assert!(handle_click(&mut app, 1, 3, screen()));
+        assert_eq!(app.filter().project.as_deref(), Some("work"));
+        assert_eq!(app.visible_indices().len(), 2);
+
+        assert!(handle_click(&mut app, 1, 3, screen()));
+        assert_eq!(app.filter().project, None);
+        assert_eq!(app.visible_indices().len(), 3);
+    }
+
+    #[test]
+    fn mouse_click_list_row_moves_cursor() {
+        let mut app = build_app();
+        app.prefs.density = Density::Compact;
+        app.prefs.sort = Sort::File;
+        app.recompute_visible();
+
+        let areas = ui::frame_areas(screen(), &app);
+        let body = ui::list::body_area(areas.center);
+        assert!(handle_click(
+            &mut app,
+            body.x.saturating_add(2),
+            body.y.saturating_add(1),
+            screen()
+        ));
+        assert_eq!(app.cursor, 1);
+    }
+
+    #[test]
+    fn mouse_click_archive_row_moves_cursor() {
+        let mut app = build_app_with_archive(
+            "a\n",
+            Some("x 2026-05-01 2026-04-01 first\nx 2026-05-02 2026-04-02 second\n"),
+        );
+        app.prefs.density = Density::Compact;
+        app.set_view(View::Archive);
+
+        let areas = ui::frame_areas(screen(), &app);
+        let body = ui::archive::body_area(areas.center);
+        assert!(handle_click(
+            &mut app,
+            body.x.saturating_add(2),
+            body.y.saturating_add(3),
+            screen()
+        ));
+        assert_eq!(app.cursor, 1);
+    }
+
+    #[test]
+    fn mouse_click_command_palette_row_runs_action() {
+        let mut app = build_app();
+        apply_action(&mut app, Action::OpenCommandPalette);
+        assert_eq!(app.mode, Mode::CommandPalette);
+
+        let palette = ui::palette_rect(screen());
+        let x = palette.x.saturating_add(3);
+        let y = palette.y.saturating_add(3);
+        assert!(handle_click(&mut app, x, y, screen()));
+        assert_eq!(app.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn mouse_click_priority_popup_sets_priority() {
+        let mut app = build_app();
+        app.mode = Mode::Insert;
+        app.draft_set_insert("task".into());
+        app.open_priority_chooser();
+
+        let areas = ui::frame_areas(screen(), &app);
+        let dlg = ui::insert_dialog_rect(screen(), areas.center);
+        let x = dlg.x.saturating_add(6);
+        let y = dlg.y.saturating_add(dlg.height).saturating_add(1);
+        assert!(handle_click(&mut app, x, y, screen()));
+        assert!(app.draft.overlay().is_none());
+        assert!(app.draft.text().starts_with("(A) "));
+    }
+
+    #[test]
+    fn rec_colon_popup_allows_literal_spec_typing() {
+        let mut app = build_app();
+        app.mode = Mode::Insert;
+        app.draft_clear();
+
+        for c in "Water plants rec:".chars() {
+            handle_insert(&mut app, key(c));
+        }
+        assert!(app.recurrence_builder_auto_triggered());
+
+        for c in "+1d".chars() {
+            handle_insert(&mut app, key(c));
+        }
+
+        assert_eq!(app.draft.text(), "Water plants rec:+1d");
+        let state = app.recurrence_state().expect("builder should stay visible");
+        assert!(state.strict);
+        assert_eq!(state.interval, 1);
+        assert_eq!(state.unit, tuxedo::recurrence::RecUnit::Day);
+
+        handle_insert(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let task = app.tasks().last().expect("task should be saved");
+        assert_eq!(task.rec.as_deref(), Some("+1d"));
+        assert_eq!(task.contexts, vec!["Paul"]);
+    }
+
+    #[test]
+    fn mouse_click_settings_theme_row_opens_theme_picker() {
+        let mut app = build_app();
+        app.mode = Mode::Settings;
+
+        let areas = ui::frame_areas(screen(), &app);
+        assert!(handle_click(
+            &mut app,
+            areas.body.x.saturating_add(3),
+            areas.body.y.saturating_add(7),
+            screen()
+        ));
+        assert_eq!(app.mode, Mode::PickTheme);
+    }
+
+    #[test]
+    fn ignored_mouse_events_do_not_reconcile_disk() {
+        let mut app = build_app();
+        std::fs::write(&app.file_path, "changed on disk\n").expect("rewrite todo.txt");
+
+        let changed = handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            screen(),
+        );
+
+        assert!(!changed);
+        assert_eq!(app.tasks()[0].raw, "a");
     }
 
     /// Build an isolated App rooted in a fresh temp dir, optionally seeding
@@ -1460,7 +2099,7 @@ mod tests {
         assert_eq!(app.tasks()[0].due.as_deref(), Some("2026-06-30"));
         assert_eq!(app.mode, Mode::Normal);
 
-        assert_eq!(resolve(&mut app, key('r')), Some(Action::Reschedule),);
+        assert_eq!(resolve(&mut app, key('r')), Some(cmd(Action::Reschedule)),);
         apply_action(&mut app, Action::Reschedule);
         assert_eq!(app.mode, Mode::Insert);
 
@@ -1485,7 +2124,7 @@ mod tests {
         assert_eq!(app.tasks()[0].due.as_deref(), None);
         assert_eq!(app.mode, Mode::Normal);
 
-        assert_eq!(resolve(&mut app, key('r')), Some(Action::Reschedule),);
+        assert_eq!(resolve(&mut app, key('r')), Some(cmd(Action::Reschedule)),);
         apply_action(&mut app, Action::Reschedule);
         assert_eq!(app.mode, Mode::Insert);
 

@@ -159,6 +159,10 @@ impl DraftState {
         self.cursor = DraftCursor::at_end(&self.text);
     }
 
+    pub fn move_to(&mut self, byte: usize) {
+        self.cursor = DraftCursor::clamped(&self.text, byte);
+    }
+
     /// Move to the start of the next word (`w`).
     pub fn move_word_forward(&mut self) {
         let s = &self.text;
@@ -240,6 +244,13 @@ impl DraftState {
         };
     }
 
+    pub fn select_autocomplete(&mut self, idx: usize, n: usize) {
+        if n == 0 {
+            return;
+        }
+        self.autocomplete_selected = idx.min(n - 1);
+    }
+
     /// Hide the popup until the next text mutation.
     pub fn suppress_autocomplete(&mut self) {
         self.autocomplete_suppressed = true;
@@ -311,6 +322,10 @@ impl App {
 
     pub fn draft_end(&mut self) {
         self.draft.move_end();
+    }
+
+    pub fn draft_move_to(&mut self, byte: usize) {
+        self.draft.move_to(byte);
     }
 
     pub fn draft_word_forward(&mut self) {

@@ -110,6 +110,60 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(para, body_area);
 }
 
+pub fn hit_cursor(area: Rect, app: &App, x: u16, y: u16) -> Option<usize> {
+    let body_area = body_area(area);
+    if !super::contains(body_area, x, y) {
+        return None;
+    }
+    let scroll = usize::from(app.view_scroll[View::List.idx()].get());
+    let line = usize::from(y.saturating_sub(body_area.y)).saturating_add(scroll);
+    task_line_map(app).get(line).copied().flatten()
+}
+
+pub fn body_area(area: Rect) -> Rect {
+    let [_header_area, _spacer, body_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .areas(area);
+    body_area
+}
+
+fn task_line_map(app: &App) -> Vec<Option<usize>> {
+    if app.tasks().is_empty() {
+        return Vec::new();
+    }
+    let visible = app.visible_indices();
+    let groups = app.visible_groups();
+    let mut out: Vec<Option<usize>> = Vec::new();
+
+    if visible.is_empty() {
+        out.push(None);
+        return out;
+    }
+
+    let blank = super::density_blank_lines(app.prefs.density);
+    let last = visible.len().saturating_sub(1);
+    let mut last_group: Option<&GroupKey> = None;
+
+    for (i, gk) in groups.iter().enumerate() {
+        if !matches!(gk, GroupKey::None) && last_group != Some(gk) {
+            if !out.is_empty() {
+                out.extend(std::iter::repeat_n(None, blank));
+            }
+            out.push(None);
+            last_group = Some(gk);
+        }
+
+        out.push(Some(i));
+        if matches!(gk, GroupKey::None) && i != last {
+            out.extend(std::iter::repeat_n(None, blank));
+        }
+    }
+    out
+}
+
 fn display_path(p: &std::path::Path) -> String {
     if let Some(home) = std::env::var_os("HOME")
         && let Ok(rel) = p.strip_prefix(&home)
@@ -191,6 +245,7 @@ fn due_bucket_color(theme: &Theme, b: ListDueBucket) -> Color {
         ListDueBucket::NextWeek => theme.accent,
         ListDueBucket::Later => theme.accent,
         ListDueBucket::NoDue => theme.dim,
+        ListDueBucket::Waiting => theme.dim,
     }
 }
 

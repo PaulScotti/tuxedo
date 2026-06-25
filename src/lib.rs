@@ -2,11 +2,13 @@
 
 pub mod action;
 pub mod app;
+pub mod calendar;
 pub mod cli;
 pub mod clipboard;
 pub mod cmd;
 pub mod config;
 pub mod core;
+pub mod gcal;
 pub mod inbox;
 pub mod keybinds;
 pub mod nl;

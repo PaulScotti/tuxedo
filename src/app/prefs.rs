@@ -16,7 +16,7 @@ impl Default for Layout {
     fn default() -> Self {
         Self {
             left: true,
-            right: true,
+            right: false,
             line_num: true,
             status_bar: true,
         }
@@ -49,10 +49,10 @@ impl Prefs {
         Self {
             theme_idx,
             density: cfg.density.unwrap_or(Density::Comfortable),
-            sort: cfg.sort.unwrap_or(Sort::Priority),
+            sort: cfg.sort.unwrap_or(Sort::Due),
             layout: Layout {
                 left: cfg.show_left.unwrap_or(true),
-                right: cfg.show_right.unwrap_or(true),
+                right: cfg.show_right.unwrap_or(false),
                 line_num: cfg.show_line_num.unwrap_or(true),
                 status_bar: cfg.show_status_bar.unwrap_or(true),
             },
@@ -146,5 +146,18 @@ impl Prefs {
         cfg.show_future = Some(self.show_future);
         cfg.hidden_keys = self.hidden_keys.clone();
         cfg.save()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_prefs_open_due_sorted_with_left_sidebar() {
+        let prefs = Prefs::from_config(Config::default());
+        assert_eq!(prefs.sort, Sort::Due);
+        assert!(prefs.layout.left);
+        assert!(!prefs.layout.right);
     }
 }

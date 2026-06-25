@@ -27,7 +27,7 @@ For a more in-depth walkthrough, please watch [this video](https://www.youtube.c
 - **Command palette.** `:` or `Ctrl-P` opens a fuzzy palette over every action — type a few letters, hit Enter. Same matcher as `/` search, ranked so start-of-label hits beat word-boundary hits beat mid-word hits.
 - **Atomic, sync-friendly writes.** Every change goes through write-temp-then-rename. If another process — Dropbox, an editor, a script — modifies the file, tuxedo reloads on the next keypress (or within ~250 ms while idle) and flashes a notice.
 - **Sibling-file archive.** `A` moves completed tasks to `done.txt` next to your file, atomically.
-- **Filter, sort, multi-select.** Cycle by `+project` or `@context`, sort by priority / due / file order, and bulk-complete or bulk-delete in visual mode.
+- **Filter, sort, multi-select.** Cycle by `+project` or `@context`, sort by due date / priority / file order, and bulk-complete or bulk-delete in visual mode.
 - **Saved searches.** Name the active `/`-search with `fs`, then recall it any time by cycling saved filters with `ff`. Stored as plain `filter.<name>` lines in the config — hand-editable like everything else.
 - **Five themes, three densities.** Cycle with `T` and `D`. Choices persist across runs.
 - **No daemon, no database, no cloud.** One file in, one file out.
@@ -218,7 +218,7 @@ and aliases.
 tuxedo add "Pay rent +home @bank due:2026-07-01"   # or: tuxedo a "..."
 tuxedo ls @bank                                     # filter by context
 tuxedo do 3                                          # mark task 3 complete
-tuxedo pri 3 A                                        # set priority
+tuxedo pri 3 1                                        # set priority
 tuxedo archive                                        # move done tasks to done.txt
 tuxedo ls --json | jq .                              # machine-readable output
 ```
@@ -229,7 +229,7 @@ tuxedo ls --json | jq .                              # machine-readable output
 | `append` | `app` | `N TEXT...` | Append text to task `N`. |
 | `prepend` | `prep` | `N TEXT...` | Prepend text to task `N`. |
 | `replace` | | `N TEXT...` | Replace task `N` entirely. |
-| `pri` | `p` | `N PRIORITY` | Set priority `A`–`Z` on task `N`. |
+| `pri` | `p` | `N PRIORITY` | Set priority `1`–`9` or `A`–`Z` on task `N`. |
 | `depri` | `dp` | `N...` | Remove priority from the given tasks. |
 | `do` | `done`, `complete` | `N...` | Mark tasks complete (recurring tasks spawn their next instance). |
 | `del` | `rm` | `N [TERM]` | Delete task `N`, or remove just `TERM` from it. Prompts unless `-f`. |
@@ -239,6 +239,7 @@ tuxedo ls --json | jq .                              # machine-readable output
 | `listpri` | `lsp` | `[PRIORITY]` | List prioritized tasks (optionally a single priority). |
 | `listproj` | `lsprj` | | List all `+projects`. |
 | `listcon` | `lsc` | | List all `@contexts`. |
+| `gcal` | | `auth\|plan\|sync` | Authorize Google Calendar, preview numeric-priority due-task slots, or sync events. |
 
 **Task numbers** are 1-based line numbers in the file, exactly as printed by
 `list` — stable regardless of how the list is filtered or sorted. `list`
@@ -253,6 +254,36 @@ shown` footer, matching todo.txt-cli.
   No prompts or footers are written in this mode.
 
 Global flags may appear before the subcommand (`tuxedo -f del 3`).
+
+### Google Calendar sync
+
+Google Calendar writes use the Calendar API and OAuth. Put the target calendar,
+busy-calendar IDs, and OAuth client credentials in the repo-local `.env`:
+
+```sh
+TUXEDO_GCAL_TARGET_CALENDAR_ID=primary
+TUXEDO_GCAL_BUSY_CALENDAR_IDS=primary,other@example.com
+TUXEDO_GCAL_TIMEZONE=America/Los_Angeles
+GOOGLE_CLIENT_ID=...
+GOOGLE_CLIENT_SECRET=...
+GOOGLE_REFRESH_TOKEN=
+```
+
+Then run:
+
+```sh
+tuxedo gcal auth    # opens a local OAuth callback and saves GOOGLE_REFRESH_TOKEN
+tuxedo gcal plan    # prints numeric-priority due-task slots without writing
+tuxedo gcal sync    # inserts/updates/deletes tuxedo-managed events
+```
+
+Events are written directly to `TUXEDO_GCAL_TARGET_CALENDAR_ID` and marked with
+private Google Calendar extended properties so later syncs update or delete
+only tuxedo-managed events. Only incomplete tasks with both `due:` and numeric
+priority `(1)` through `(9)` are scheduled inside 6:30 AM-10 PM; `l:` controls
+duration and defaults to 30 minutes. The TUI does not auto-sync after edits;
+press `C` or run `sync Google Calendar` from the command palette to sync
+manually.
 
 **Differences from todo.txt-cli:** `do` marks a task complete but does **not**
 auto-archive it — completed tasks stay in the file until you run `archive` (or
@@ -357,6 +388,8 @@ chords like `ZZ`, modifier forms like `Ctrl-n` / `Alt-x`, named keys like
 | `i` | edit current task in Insert mode (see [Edit dialog](#edit-dialog)) |
 | `x` | toggle complete |
 | `dd` | delete task |
+| `1`–`9` | set numeric priority on current task |
+| `W` | set waiting priority; due sort places it in `WAITING` below `NO DUE DATE` |
 | `p` | cycle priority A → B → C → · |
 | `c` | add or remove a context |
 | `+` | add a project |
@@ -399,7 +432,7 @@ The modal keys below apply in Normal mode:
 | `fc` | filter by context (`j` / `k` cycles, `Esc` clears) |
 | `ff` | pick a saved search (`j` / `k` cycles, `Enter` keeps, `Esc` reverts) |
 | `fs` | save the active `/`-search as a named filter |
-| `S` | cycle sort: priority → due → file order |
+| `S` | cycle sort: due date → file order → priority |
 | `v` | enter visual / multi-select; `space` toggles a row |
 | `x` / `dd` (in visual) | bulk-complete / bulk-delete the selection |
 | `l` | list (default) view |
@@ -423,6 +456,7 @@ The modal keys below apply in Normal mode:
 | --- | --- |
 | `:` / `Ctrl-P` | command palette |
 | `s` | share capture QR (phone PWA) |
+| `C` | sync Google Calendar |
 | `?` | help overlay |
 | `,` | settings overlay |
 | `q` | quit |
@@ -436,6 +470,11 @@ any terminal that supports it (kitty, alacritty, wezterm, iTerm2, foot,
 modern xterm; tmux when `set -g set-clipboard on`). Older terminals will
 silently ignore the keystroke.
 
+Native terminal drag-to-select is enabled by default so you can select visible
+text with the mouse and copy it into other apps. If you want tuxedo to capture
+mouse clicks and scroll events instead, launch with `TUXEDO_MOUSE_CAPTURE=1`;
+native drag selection is terminal-owned again when that variable is unset.
+
 ## todo.txt format
 
 Standard [todo.txt](https://github.com/todotxt/todo.txt) lines:
@@ -444,13 +483,15 @@ Standard [todo.txt](https://github.com/todotxt/todo.txt) lines:
 (A) 2026-04-28 Call dentist @phone +health due:2026-05-08
 ```
 
-- `(A)` — priority, A through Z (omit for none)
+- `(A)` / `(1)` / `(W)` — priority, `1` through `9` or `A` through `Z`; `W` marks waiting and sorts below no-due tasks in due sort
 - `2026-04-28` — creation date in ISO 8601
 - `+project` — project tag
 - `@context` — context tag
 - `key:value` — extension; `due:YYYY-MM-DD` is recognized for sort and
-  due-bucket grouping in the list view. Keys you'd rather not see can be
-  hidden from the rows via [`hide_keys`](#hiding-keyvalue-tags)
+  due-bucket grouping in the list view, and `l:15m` / `l:1h` records task
+  length for calendar scheduling. Missing or malformed `l:` values default
+  to 30 minutes. Keys you'd rather not see can be hidden from the rows via
+  [`hide_keys`](#hiding-keyvalue-tags)
 - `rec:[+]N{d,b,w,m,y}` — recurrence; on completion (`x`), tuxedo inserts
   a fresh copy of the task with `due:` advanced by `N` days, business
   days (Mon–Fri), weeks, months, or years. The `+` prefix means
@@ -496,7 +537,7 @@ Recognized vocabulary:
 - **Recurrence** — `daily`, `weekly`, `biweekly`, `monthly`, `yearly`, `annually`, `every monday`, `every 2 weeks`, `every other friday`, `every business day`.
 - **Threshold** — `show 3 days before due`, `2 weeks before due`.
 - **Projects / contexts** — prose form `project home` and `context bank`, or the standard `+home` / `@bank` sigils.
-- **Priority** — `high priority` → A, `medium priority` → B, `low priority` → C, or `priority A`.
+- **Priority** — `priority 1` through `priority 9`, `high priority` → A, `medium priority` → B, `low priority` → C, or `priority A`.
 
 Parsing is rule-based and runs locally — no network calls, no API key. If
 the buffer already contains a `due:`, `rec:`, or `t:` token, tuxedo assumes

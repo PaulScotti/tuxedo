@@ -54,7 +54,7 @@ impl App {
             })
             .collect();
 
-        filter::sort_by_prefs(&mut idxs, tasks, self.prefs.sort);
+        filter::sort_by_prefs(&mut idxs, tasks, self.prefs.sort, today);
 
         let groups: Vec<GroupKey> = match self.prefs.sort {
             Sort::File => vec![GroupKey::None; idxs.len()],
@@ -210,18 +210,20 @@ mod tests {
                    c due:2026-05-08\n\
                    d due:2026-05-15\n\
                    e due:2026-05-25\n\
-                   f\n";
+                   f\n\
+                   (W) g due:2026-05-06\n";
         let mut app = build_app(raw);
         app.prefs.sort = Sort::Due;
         app.recompute_visible();
         let groups = app.visible_groups();
-        assert_eq!(groups.len(), 6);
+        assert_eq!(groups.len(), 7);
         assert_eq!(groups[0], GroupKey::ListDue(ListDueBucket::Overdue));
         assert_eq!(groups[1], GroupKey::ListDue(ListDueBucket::Today));
         assert_eq!(groups[2], GroupKey::ListDue(ListDueBucket::ThisWeek));
         assert_eq!(groups[3], GroupKey::ListDue(ListDueBucket::NextWeek));
         assert_eq!(groups[4], GroupKey::ListDue(ListDueBucket::Later));
         assert_eq!(groups[5], GroupKey::ListDue(ListDueBucket::NoDue));
+        assert_eq!(groups[6], GroupKey::ListDue(ListDueBucket::Waiting));
     }
 
     #[test]

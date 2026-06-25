@@ -9,6 +9,13 @@ use crate::search::subseq_match_ci;
 use crate::theme::Theme;
 use crate::todo;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilterHit {
+    Project(String),
+    Context(String),
+    Saved { name: String, query: String },
+}
+
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme();
     super::fill_bg(frame, area, Style::default().bg(theme.panel));
@@ -89,6 +96,53 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 
     let para = Paragraph::new(lines).style(Style::default().bg(theme.panel).fg(theme.fg));
     frame.render_widget(para, area);
+}
+
+pub fn hit_test(area: Rect, app: &App, x: u16, y: u16) -> Option<FilterHit> {
+    if !super::contains(area, x, y) {
+        return None;
+    }
+    let row = usize::from(y.saturating_sub(area.y));
+    row_hits(app).get(row).cloned().flatten()
+}
+
+fn row_hits(app: &App) -> Vec<Option<FilterHit>> {
+    let projects = ordered_unique(app.tasks(), |t| &t.projects);
+    let contexts = ordered_unique(app.tasks(), |t| &t.contexts);
+
+    let mut hits: Vec<Option<FilterHit>> = Vec::new();
+    hits.push(None); // FILTERS
+    hits.push(None); // blank
+    hits.push(None); // PROJECTS
+    if projects.is_empty() {
+        hits.push(None);
+    } else {
+        for (name, _) in projects {
+            hits.push(Some(FilterHit::Project(name)));
+        }
+    }
+    hits.push(None); // blank
+    hits.push(None); // CONTEXTS
+    if contexts.is_empty() {
+        hits.push(None);
+    } else {
+        for (name, _) in contexts {
+            hits.push(Some(FilterHit::Context(name)));
+        }
+    }
+
+    let saved = app.saved_filters();
+    if !saved.is_empty() {
+        hits.push(None); // blank
+        hits.push(None); // SAVED
+        for f in saved {
+            hits.push(Some(FilterHit::Saved {
+                name: f.name.clone(),
+                query: f.query.clone(),
+            }));
+        }
+    }
+    hits
 }
 
 fn filter_row<'a>(

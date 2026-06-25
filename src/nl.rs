@@ -350,7 +350,7 @@ fn pass_leading_priority(scratch: &mut Scratch, p: &mut ParsedNl) {
     let bytes = scratch.text.as_bytes();
     if bytes.len() >= 4
         && bytes[0] == b'('
-        && bytes[1].is_ascii_uppercase()
+        && crate::todo::is_priority_char(bytes[1] as char)
         && bytes[2] == b')'
         && bytes[3] == b' '
     {
@@ -1050,6 +1050,15 @@ fn pass_priority(scratch: &mut Scratch, p: &mut ParsedNl) {
                 Some("a") => Some(('A', 2)),
                 Some("b") => Some(('B', 2)),
                 Some("c") => Some(('C', 2)),
+                Some("1") => Some(('1', 2)),
+                Some("2") => Some(('2', 2)),
+                Some("3") => Some(('3', 2)),
+                Some("4") => Some(('4', 2)),
+                Some("5") => Some(('5', 2)),
+                Some("6") => Some(('6', 2)),
+                Some("7") => Some(('7', 2)),
+                Some("8") => Some(('8', 2)),
+                Some("9") => Some(('9', 2)),
                 Some("high") | Some("highest") => Some(('A', 2)),
                 Some("medium") | Some("med") => Some(('B', 2)),
                 Some("low") => Some(('C', 2)),

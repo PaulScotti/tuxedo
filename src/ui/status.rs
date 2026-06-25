@@ -76,6 +76,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let update_suffix = app
         .update_available()
         .map(|tag| format!(" · ↑ {tag} (tuxedo update)"));
+    let gcal_suffix = app
+        .gcal_sync_running()
+        .then(|| " · gcal syncing".to_string());
     let right_text = right_parts.join(" · ");
 
     // Append a chord indicator (e.g. " g…") so two-key sequences like gg/dd/fp
@@ -92,7 +95,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         .as_deref()
         .map(|s| s.chars().count() as u16)
         .unwrap_or(0);
-    let right_w = right_text.chars().count() as u16 + update_w + 1;
+    let gcal_w = gcal_suffix
+        .as_deref()
+        .map(|s| s.chars().count() as u16)
+        .unwrap_or(0);
+    let right_w = right_text.chars().count() as u16 + update_w + gcal_w + 1;
     let middle_w = area.width.saturating_sub(chip_w).saturating_sub(right_w);
 
     let [chip_area, mid_area, right_area] = Layout::horizontal([
@@ -122,25 +129,25 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         mid_area,
     );
 
-    let right_line = if let Some(suffix) = update_suffix {
-        Line::from(vec![
-            Span::styled(right_text, Style::default().fg(theme.dim)),
-            Span::styled(
-                suffix,
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ", Style::default().fg(theme.dim)),
-        ])
-        .style(Style::default().bg(theme.statusbar))
-    } else {
-        Line::from(Span::styled(
-            format!("{right_text} "),
-            Style::default().fg(theme.dim),
-        ))
-        .style(Style::default().bg(theme.statusbar))
-    };
+    let mut right_spans = vec![Span::styled(right_text, Style::default().fg(theme.dim))];
+    if let Some(suffix) = update_suffix {
+        right_spans.push(Span::styled(
+            suffix,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(suffix) = gcal_suffix {
+        right_spans.push(Span::styled(
+            suffix,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    right_spans.push(Span::styled(" ", Style::default().fg(theme.dim)));
+    let right_line = Line::from(right_spans).style(Style::default().bg(theme.statusbar));
     frame.render_widget(
         Paragraph::new(right_line)
             .style(Style::default().bg(theme.statusbar))

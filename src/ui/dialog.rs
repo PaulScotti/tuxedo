@@ -7,6 +7,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use crate::app::{
     App, BuilderField, CalendarTarget, DraftOverlay, Mode, REC_UNIT_ORDER, TokenKind,
 };
+use crate::recurrence::RecUnit;
 use crate::theme::Theme;
 
 /// Classifier output: byte range + what kind of token lives there. Segments
@@ -20,6 +21,27 @@ pub(crate) enum SegmentKind {
     Context,
     Due,
     KeyValue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogHit {
+    DraftCursor(usize),
+    Autocomplete(usize),
+    Slash(usize),
+    CalendarDay(chrono::NaiveDate),
+    CalendarPrevMonth,
+    CalendarNextMonth,
+    CalendarToday,
+    CalendarTomorrow,
+    CalendarWeek,
+    CalendarMonth,
+    CalendarClear,
+    RecurrenceField(BuilderField),
+    RecurrenceUnit(RecUnit),
+    RecurrenceStrict(bool),
+    RecurrenceAccept,
+    RecurrenceCancel,
+    Priority(u8),
 }
 
 /// Walk a draft and tag each byte range with what it represents in the
@@ -47,7 +69,7 @@ pub(crate) fn classify_draft(s: &str) -> Vec<(std::ops::Range<usize>, SegmentKin
         }
     }
 
-    // Leading priority "(A)" through "(Z)".
+    // Leading priority, e.g. "(A)" or "(1)".
     if let Some(end) = match_priority(bytes, i) {
         let pri_char = bytes[i + 1] as char;
         out.push((i..end, SegmentKind::Priority(pri_char)));
@@ -92,7 +114,7 @@ pub(crate) fn classify_draft(s: &str) -> Vec<(std::ops::Range<usize>, SegmentKin
 fn match_priority(bytes: &[u8], i: usize) -> Option<usize> {
     if bytes.len() >= i + 3
         && bytes[i] == b'('
-        && bytes[i + 1].is_ascii_uppercase()
+        && crate::todo::is_priority_char(bytes[i + 1] as char)
         && bytes[i + 2] == b')'
     {
         Some(i + 3)
@@ -360,11 +382,20 @@ fn preview_line<'a>(app: &App) -> Line<'a> {
                         .add_modifier(Modifier::BOLD),
                 ));
             }
-            if let Some(d) = t.due {
+            if let Some(d) = t.due.as_deref() {
                 spans.push(Span::styled("· ", Style::default().fg(theme.dim)));
                 spans.push(Span::styled(
                     format!("due {d} "),
                     Style::default().fg(theme.due),
+                ));
+            }
+            if let Some(length) = crate::ui::task_length_label(&t) {
+                spans.push(Span::styled("· ", Style::default().fg(theme.dim)));
+                spans.push(Span::styled(
+                    format!("length {length} "),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
                 ));
             }
             let np = t.projects.len();
@@ -554,6 +585,127 @@ pub fn render_autocomplete(frame: &mut Frame, dlg: Rect, screen: Rect, app: &App
     );
 }
 
+pub fn hit_insert(dlg: Rect, screen: Rect, app: &App, x: u16, y: u16) -> Option<DialogHit> {
+    match app.draft.overlay() {
+        Some(DraftOverlay::SlashMenu(_)) => hit_slash_menu(dlg, screen, app, x, y),
+        Some(DraftOverlay::Calendar(_)) => hit_calendar(dlg, screen, app, x, y),
+        Some(DraftOverlay::RecurrenceBuilder(_)) => hit_recurrence_builder(dlg, screen, app, x, y),
+        Some(DraftOverlay::PriorityChooser(_)) => hit_priority_chooser(dlg, screen, x, y),
+        None => {
+            hit_autocomplete(dlg, screen, app, x, y).or_else(|| hit_insert_input(dlg, app, x, y))
+        }
+    }
+}
+
+pub fn hit_prompt(dlg: Rect, screen: Rect, app: &App, x: u16, y: u16) -> Option<DialogHit> {
+    hit_autocomplete(dlg, screen, app, x, y).or_else(|| hit_prompt_input(dlg, app, x, y))
+}
+
+fn hit_autocomplete(dlg: Rect, screen: Rect, app: &App, x: u16, y: u16) -> Option<DialogHit> {
+    if !app.autocomplete_visible() {
+        return None;
+    }
+    let matches = app.autocomplete_matches();
+    if matches.is_empty() {
+        return None;
+    }
+    let longest = matches.iter().map(|s| s.chars().count()).max().unwrap_or(0);
+    let popup_w: u16 = (((longest as u16).saturating_add(3)).max(16)).min(dlg.width.max(16));
+    let popup_h: u16 = matches.len() as u16;
+    let area = anchor_below_dialog(dlg, screen, popup_w, popup_h);
+    if !crate::ui::contains(area, x, y) {
+        return None;
+    }
+    let idx = usize::from(y.saturating_sub(area.y));
+    (idx < matches.len()).then_some(DialogHit::Autocomplete(idx))
+}
+
+fn hit_insert_input(dlg: Rect, app: &App, x: u16, y: u16) -> Option<DialogHit> {
+    let inner = inner_rect(dlg);
+    let [_p1, input_area, _preview_area, _p2, _hint_area, _p3] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let [_prefix_area, content_area] =
+        Layout::horizontal([Constraint::Length(4), Constraint::Min(0)]).areas(input_area);
+    if !crate::ui::contains(content_area, x, y) {
+        return None;
+    }
+    let cursor = app.draft.cursor().min(app.draft.text().len());
+    let cursor_col = app.draft.text()[..cursor].chars().count();
+    let avail = content_area.width as usize;
+    let scroll_x = if avail == 0 {
+        0
+    } else {
+        cursor_col.saturating_sub(avail.saturating_sub(1))
+    };
+    let col = usize::from(x.saturating_sub(content_area.x)).saturating_add(scroll_x);
+    Some(DialogHit::DraftCursor(byte_for_char_col(
+        app.draft.text(),
+        col,
+    )))
+}
+
+fn hit_prompt_input(dlg: Rect, app: &App, x: u16, y: u16) -> Option<DialogHit> {
+    let inner = inner_rect(dlg);
+    let [_p, input_area, _p2] = Layout::vertical([
+        Constraint::Length(0),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
+    if !crate::ui::contains(input_area, x, y) {
+        return None;
+    }
+    let draft_x = input_area.x.saturating_add(3);
+    if x < draft_x {
+        return Some(DialogHit::DraftCursor(0));
+    }
+    let col = usize::from(x.saturating_sub(draft_x));
+    Some(DialogHit::DraftCursor(byte_for_char_col(
+        app.draft.text(),
+        col,
+    )))
+}
+
+fn hit_slash_menu(dlg: Rect, screen: Rect, app: &App, x: u16, y: u16) -> Option<DialogHit> {
+    let matches = app.slash_matches();
+    if matches.is_empty() {
+        return None;
+    }
+    let label_w = matches
+        .iter()
+        .map(|e| e.label.chars().count())
+        .max()
+        .unwrap_or(0);
+    let desc_w = matches
+        .iter()
+        .map(|e| e.description.chars().count())
+        .max()
+        .unwrap_or(0);
+    let cmd_w = matches
+        .iter()
+        .map(|e| e.cmd.chars().count())
+        .max()
+        .unwrap_or(0);
+    let content_w = label_w + 4 + desc_w + 4 + cmd_w + 4;
+    let popup_w: u16 = (content_w as u16).max(60).min(screen.width.max(40));
+    let popup_h: u16 = matches.len() as u16 + 5;
+    let area = anchor_below_dialog(dlg, screen, popup_w, popup_h);
+    let inner = inner_rect(area);
+    if !crate::ui::contains(inner, x, y) {
+        return None;
+    }
+    let row = usize::from(y.saturating_sub(inner.y));
+    let idx = row.checked_sub(1)?;
+    (idx < matches.len()).then_some(DialogHit::Slash(idx))
+}
+
 /// Anchor a popup `popup_w` × `popup_h` cells just below `dlg`, clamping into
 /// `screen` so it stays visible at the bottom/right edges. Mirrors the
 /// `render_autocomplete` placement code so every overlay floats in the same
@@ -575,6 +727,185 @@ fn anchor_below_dialog(dlg: Rect, screen: Rect, popup_w: u16, popup_h: u16) -> R
         width: popup_w,
         height: popup_h,
     }
+}
+
+fn inner_rect(area: Rect) -> Rect {
+    Rect {
+        x: area.x.saturating_add(1),
+        y: area.y.saturating_add(1),
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    }
+}
+
+fn byte_for_char_col(s: &str, col: usize) -> usize {
+    s.char_indices()
+        .nth(col)
+        .map(|(idx, _)| idx)
+        .unwrap_or(s.len())
+}
+
+fn hit_calendar(dlg: Rect, screen: Rect, app: &App, x: u16, y: u16) -> Option<DialogHit> {
+    use chrono::{Datelike, NaiveDate};
+
+    let state = app.calendar_state()?;
+    let popup_w: u16 = 50u16.min(screen.width.max(40));
+    let popup_h: u16 = 13;
+    let area = anchor_below_dialog(dlg, screen, popup_w, popup_h);
+    let inner = inner_rect(area);
+    if !crate::ui::contains(inner, x, y) {
+        return None;
+    }
+
+    let rel_y = y.saturating_sub(inner.y);
+    let rel_x = x.saturating_sub(inner.x);
+    let focused = state.focused;
+
+    if rel_y == 0 {
+        let month_label = format!("{} {}", month_name(focused.month()), focused.year());
+        let next_start = 2 + 3 + month_label.chars().count() as u16;
+        if (2..5).contains(&rel_x) {
+            return Some(DialogHit::CalendarPrevMonth);
+        }
+        if (next_start..next_start.saturating_add(3)).contains(&rel_x) {
+            return Some(DialogHit::CalendarNextMonth);
+        }
+        return None;
+    }
+
+    let first_of_month =
+        NaiveDate::from_ymd_opt(focused.year(), focused.month(), 1).unwrap_or(focused);
+    let lead = first_of_month.weekday().num_days_from_sunday() as i64;
+    let days_in_month = days_in_month(focused.year(), focused.month());
+    let week_rows = calendar_week_rows(focused);
+
+    if (2..2 + week_rows).contains(&rel_y) && rel_x >= 2 {
+        let col = (rel_x - 2) / 4;
+        if col < 7 {
+            let week = i64::from(rel_y - 2);
+            let pos = 1 + week * 7 - lead + i64::from(col);
+            if pos >= 0 && pos < days_in_month as i64 {
+                let n = (pos + 1) as u32;
+                if let Some(date) = NaiveDate::from_ymd_opt(focused.year(), focused.month(), n) {
+                    return Some(DialogHit::CalendarDay(date));
+                }
+            }
+        }
+    }
+
+    if rel_y == week_rows + 4 {
+        return calendar_footer_hit(rel_x);
+    }
+    None
+}
+
+fn calendar_week_rows(focused: chrono::NaiveDate) -> u16 {
+    use chrono::Datelike;
+
+    let first_of_month =
+        chrono::NaiveDate::from_ymd_opt(focused.year(), focused.month(), 1).unwrap_or(focused);
+    let lead = first_of_month.weekday().num_days_from_sunday() as i64;
+    let days_in_month = days_in_month(focused.year(), focused.month()) as i64;
+    let mut rows = 0u16;
+    let mut day = 1i64;
+    for _ in 0..6 {
+        if day - lead >= days_in_month {
+            break;
+        }
+        rows += 1;
+        day += 7;
+    }
+    rows
+}
+
+fn calendar_footer_hit(rel_x: u16) -> Option<DialogHit> {
+    let mut cursor = 2u16;
+    for (key, label, hit) in [
+        ("t", "today", DialogHit::CalendarToday),
+        ("T", "tmw", DialogHit::CalendarTomorrow),
+        ("w", "+1w", DialogHit::CalendarWeek),
+        ("m", "+1mo", DialogHit::CalendarMonth),
+        ("x", "clear", DialogHit::CalendarClear),
+    ] {
+        let width = key.chars().count() as u16 + label.chars().count() as u16 + 2;
+        if rel_x >= cursor && rel_x < cursor.saturating_add(width) {
+            return Some(hit);
+        }
+        cursor = cursor.saturating_add(width).saturating_add(2);
+    }
+    None
+}
+
+fn hit_recurrence_builder(dlg: Rect, screen: Rect, app: &App, x: u16, y: u16) -> Option<DialogHit> {
+    let state = app.recurrence_state()?;
+    let popup_w: u16 = 60;
+    let popup_h: u16 = 9;
+    let area = anchor_below_dialog(dlg, screen, popup_w, popup_h);
+    let inner = inner_rect(area);
+    if !crate::ui::contains(inner, x, y) {
+        return None;
+    }
+    let rel_y = y.saturating_sub(inner.y);
+    let rel_x = x.saturating_sub(inner.x);
+
+    if rel_y == 1 {
+        let mut cursor = 2u16 + 6; // "  " + "every "
+        let interval_w = state.interval.to_string().chars().count() as u16 + 2;
+        if rel_x >= cursor && rel_x < cursor.saturating_add(interval_w) {
+            return Some(DialogHit::RecurrenceField(BuilderField::Interval));
+        }
+        cursor = cursor.saturating_add(interval_w).saturating_add(2);
+        for unit in REC_UNIT_ORDER.iter().copied() {
+            let label = match unit {
+                RecUnit::Day => "day",
+                RecUnit::Week => "week",
+                RecUnit::Month => "month",
+                RecUnit::Year => "year",
+                RecUnit::BusinessDay => "business",
+            };
+            let width = label.chars().count() as u16 + 2;
+            if rel_x >= cursor && rel_x < cursor.saturating_add(width) {
+                return Some(DialogHit::RecurrenceUnit(unit));
+            }
+            cursor = cursor.saturating_add(width);
+        }
+    }
+
+    if rel_y == 3 {
+        let strict_start = 2u16 + 6; // "  " + "mode  "
+        let strict_w = " strict ".chars().count() as u16;
+        let after_start = strict_start.saturating_add(strict_w).saturating_add(1);
+        let after_w = " after-complete ".chars().count() as u16;
+        if rel_x >= strict_start && rel_x < strict_start.saturating_add(strict_w) {
+            return Some(DialogHit::RecurrenceStrict(true));
+        }
+        if rel_x >= after_start && rel_x < after_start.saturating_add(after_w) {
+            return Some(DialogHit::RecurrenceStrict(false));
+        }
+        return Some(DialogHit::RecurrenceField(BuilderField::Mode));
+    }
+
+    if rel_y == 7 {
+        if (20..32).contains(&rel_x) {
+            return Some(DialogHit::RecurrenceAccept);
+        }
+        if rel_x >= 36 {
+            return Some(DialogHit::RecurrenceCancel);
+        }
+    }
+    None
+}
+
+fn hit_priority_chooser(dlg: Rect, screen: Rect, x: u16, y: u16) -> Option<DialogHit> {
+    let popup_w: u16 = 24;
+    let popup_h: u16 = 8;
+    let area = anchor_below_dialog(dlg, screen, popup_w, popup_h);
+    let inner = inner_rect(area);
+    if !crate::ui::contains(inner, x, y) {
+        return None;
+    }
+    let row = y.saturating_sub(inner.y);
+    (row < 4).then_some(DialogHit::Priority(row as u8))
 }
 
 /// Dispatch to the right per-overlay render function. Returns true when an
@@ -1414,6 +1745,19 @@ mod tests {
         assert!(
             text.contains("pri A"),
             "preview should show 'pri A'\n{text}"
+        );
+    }
+
+    #[test]
+    fn preview_line_shows_length_chip() {
+        let app = build_insert_app("plain\n", "Write proposal l:1h");
+        let backend = TestBackend::new(80, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &app)).unwrap();
+        let text = dialog_inner_text(terminal.backend().buffer());
+        assert!(
+            text.contains("length 1h"),
+            "preview should show 'length 1h'\n{text}"
         );
     }
 

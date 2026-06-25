@@ -71,6 +71,29 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(para, inner);
 }
 
+pub fn hit_choice(area: Rect, x: u16, y: u16) -> Option<char> {
+    if !super::contains(area, x, y) {
+        return None;
+    }
+    let inner = Rect {
+        x: area.x.saturating_add(1),
+        y: area.y.saturating_add(1),
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    if !super::contains(inner, x, y) {
+        return None;
+    }
+    let choice_start = if inner.width >= super::logo::WIDTH {
+        usize::from(super::logo::HEIGHT) + 3
+    } else {
+        2
+    };
+    let row = usize::from(y.saturating_sub(inner.y));
+    let idx = row.checked_sub(choice_start)?;
+    CHOICES.get(idx).and_then(|(key, _)| key.chars().next())
+}
+
 fn pad_key(s: &str, w: usize) -> String {
     let len = s.chars().count();
     if len >= w {
