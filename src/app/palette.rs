@@ -158,7 +158,7 @@ pub const ENTRIES: &[PaletteEntry] = &[
         action: Action::ArchiveCompleted,
     },
     PaletteEntry {
-        label: "show done in list",
+        label: "show done due today",
         keys: "H",
         action: Action::ToggleShowDone,
     },
@@ -221,6 +221,16 @@ pub const ENTRIES: &[PaletteEntry] = &[
         label: "sync Google Calendar",
         keys: "C",
         action: Action::SyncCalendar,
+    },
+    PaletteEntry {
+        label: "sync tasks website",
+        keys: "V",
+        action: Action::SyncTasksSite,
+    },
+    PaletteEntry {
+        label: "toggle mouse capture",
+        keys: "\\",
+        action: Action::ToggleMouseCapture,
     },
     PaletteEntry {
         label: "escape / clear",
@@ -545,6 +555,8 @@ mod tests {
             Action::OpenShare,
             Action::OpenThemePicker,
             Action::SyncCalendar,
+            Action::SyncTasksSite,
+            Action::ToggleMouseCapture,
             Action::Reschedule,
         ];
         for a in required {

@@ -2,7 +2,7 @@
 source: tests/snapshots.rs
 expression: buffer_to_text(&buf)
 ---
- FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  15 tas DETAIL                           
+ FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  18 tas DETAIL                           
                                                                                                     
  PROJECTS                  (1)  TODAY  ─────────────────────────── priority  (A)                    
    +work             4      1 ▸ (A) Finish Q2 board deck +work @la created   2026-05-01             
@@ -13,24 +13,24 @@ expression: buffer_to_text(&buf)
    +personal         1      4       Migrate analytics to new pipel RAW                              
    +travel           1      5       Pay rent due:2026-05-15 rec:+1                                  
                            (2)  LATER  ─────────────────────────── (A) 2026-05-01 Finish Q2 board   
- CONTEXTS                   6   (B) Renew passport before summer t deck +work @laptop               
-   @errands          4      7   (C) Pay quarterly estimated taxes  due:2026-05-06                   
-   @home             4     (8)  NO DUE DATE  ─────────────────────                                  
-   @laptop           4      8   (B) Draft hiring rubric for senior                                  
-   @phone            3      9   (C) Order new running shoes +healt                                  
-                           10       Pick up dry cleaning @errands                                   
-                           11       Schedule annual physical @phon                                  
-                           12       Read "Designing Data-Intensive                                  
-                           13       Send thank-you note to mentor                                   
-                           14       Plan Saturday hike with K. @ph                                  
-                           15       Replace bathroom faucet washer                                  
+ COMBOS                     6   (B) Renew passport before summer t deck +work @laptop               
+   Paul+Personal     0      7   (C) Pay quarterly estimated taxes  due:2026-05-06                   
+   Employees        15     (8)  NO DUE DATE  ─────────────────────                                  
+   C-Suite           0      8   (B) Draft hiring rubric for senior                                  
+   No Context        1      9   (C) Order new running shoes +healt                                  
+                           10       Pick up dry cleaning @errands  CALENDAR                         
+ CONTEXTS                  11       Schedule annual physical @phon                                  
+   @errands          4     12       Read "Designing Data-Intensive gcal not loaded                  
+   @home             4     13       Send thank-you note to mentor                                   
+   @laptop           4     14       Plan Saturday hike with K. @ph                                  
+   @phone            3     15       Replace bathroom faucet washer                                  
+                           (3)  DONE  ────────────────────────────                                  
+                           16 ✓     Submit expense report +work @l                                  
+                           17 ✓     Renew domain registration +wor                                  
+                           18 ✓     Book flights for July trip +tr                                  
                                                                                                     
                                                                                                     
                                                                                                     
                                                                                                     
                                                                                                     
-                                                                                                    
-                                                                                                    
-                                                                                                    
-                                                                                                    
- NORMAL   j/k · n new · r reschedule · x done · / search · ? 15 open · 2026-05-06 · tuxedo 2026.6.3
+ NORMAL   j/k · n new · r reschedule · x done · / search · ? 18 open · 2026-05-06 · tuxedo 2026.6.3

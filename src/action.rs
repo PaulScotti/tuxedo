@@ -58,6 +58,10 @@ pub enum Action {
     OpenThemePicker,
     /// Run an explicit Google Calendar sync for eligible tasks.
     SyncCalendar,
+    /// Regenerate and publish the static tasks website.
+    SyncTasksSite,
+    /// Toggle terminal mouse capture. When off, native drag-to-select works.
+    ToggleMouseCapture,
 }
 
 impl Action {
@@ -109,6 +113,8 @@ impl Action {
             "open_share" | "share" => Some(Self::OpenShare),
             "open_theme_picker" | "theme_picker" => Some(Self::OpenThemePicker),
             "sync_calendar" | "calendar_sync" | "gcal_sync" => Some(Self::SyncCalendar),
+            "sync_tasks_site" | "tasks_site_sync" | "site_sync" => Some(Self::SyncTasksSite),
+            "toggle_mouse_capture" | "mouse_capture" => Some(Self::ToggleMouseCapture),
             _ => None,
         }
     }
@@ -147,6 +153,30 @@ mod tests {
         assert_eq!(
             Action::from_keybind_name("gcal_sync"),
             Some(Action::SyncCalendar)
+        );
+    }
+
+    #[test]
+    fn toggle_mouse_capture_is_rebindable() {
+        assert_eq!(
+            Action::from_keybind_name("toggle_mouse_capture"),
+            Some(Action::ToggleMouseCapture)
+        );
+        assert_eq!(
+            Action::from_keybind_name("mouse_capture"),
+            Some(Action::ToggleMouseCapture)
+        );
+    }
+
+    #[test]
+    fn sync_tasks_site_is_rebindable() {
+        assert_eq!(
+            Action::from_keybind_name("sync_tasks_site"),
+            Some(Action::SyncTasksSite)
+        );
+        assert_eq!(
+            Action::from_keybind_name("site_sync"),
+            Some(Action::SyncTasksSite)
         );
     }
 }

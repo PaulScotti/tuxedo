@@ -42,7 +42,7 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
 const SUBCOMMANDS: &[&str] = &[
     "add", "a", "append", "app", "prepend", "prep", "replace", "pri", "p", "depri", "dp", "done",
     "do", "complete", "del", "rm", "archive", "list", "ls", "listall", "lsa", "listpri", "lsp",
-    "listproj", "lsprj", "listcon", "lsc", "gcal",
+    "listproj", "lsprj", "listcon", "lsc", "gcal", "site",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +64,10 @@ fn find_subcommand(argv: &[String]) -> Option<SubcommandPos> {
             if SUBCOMMANDS.contains(&a) {
                 return Some(SubcommandPos { cmd: i, path: None });
             }
-            if argv.get(i + 1).is_some_and(|next| next == "gcal") {
+            if argv
+                .get(i + 1)
+                .is_some_and(|next| next == "gcal" || next == "site")
+            {
                 return Some(SubcommandPos {
                     cmd: i + 1,
                     path: Some(i),
@@ -133,6 +136,7 @@ pub fn run(argv: &[String]) -> Result<Option<i32>> {
         "listproj" | "lsprj" => cmd_listtags(&store, json, TagKind::Project),
         "listcon" | "lsc" => cmd_listtags(&store, json, TagKind::Context),
         "gcal" => cmd_gcal(&store, pos, json),
+        "site" => cmd_site(&store, pos, json),
         other => {
             eprintln!("tuxedo: unknown command: {other}");
             2
@@ -226,6 +230,64 @@ fn cmd_gcal(store: &Store, pos: &[String], json: bool) -> i32 {
             Err(e) => store_error(json, "gcal sync", e),
         },
         _ => usage("gcal auth|plan|sync"),
+    }
+}
+
+fn cmd_site(store: &Store, pos: &[String], json: bool) -> i32 {
+    let Some(cmd) = pos.first().map(String::as_str) else {
+        return err("usage: tuxedo [TODO] site sync");
+    };
+    if cmd != "sync" {
+        return err("usage: tuxedo [TODO] site sync");
+    }
+    match crate::site::sync(store.tasks(), store.today(), store.file_path()) {
+        Ok(report) if json => {
+            let mut branch = String::new();
+            json::esc(&report.branch, &mut branch);
+            let commit = match report.commit {
+                Some(commit) => {
+                    let mut out = String::new();
+                    json::esc(&commit, &mut out);
+                    out
+                }
+                None => "null".to_string(),
+            };
+            println!(
+                "{{\"ok\":true,\"tasks\":{},\"contexts\":{},\"files\":{},\"committed\":{},\"pushed\":{},\"branch\":{},\"commit\":{}}}",
+                report.tasks,
+                report.contexts,
+                report.files,
+                report.committed,
+                report.pushed,
+                branch,
+                commit
+            );
+            0
+        }
+        Ok(report) => {
+            if report.committed {
+                println!(
+                    "TASKS SITE: {} tasks, {} contexts, pushed {} to {}",
+                    report.tasks,
+                    report.contexts,
+                    report.commit.as_deref().unwrap_or("commit"),
+                    report.branch
+                );
+            } else {
+                println!(
+                    "TASKS SITE: unchanged; no push ({} tasks, {} contexts)",
+                    report.tasks, report.contexts
+                );
+            }
+            0
+        }
+        Err(e) if json => {
+            let mut error = String::new();
+            json::esc(&e.to_string(), &mut error);
+            println!("{{\"ok\":false,\"error\":{error}}}");
+            1
+        }
+        Err(e) => err(format!("site sync failed: {e}")),
     }
 }
 
@@ -878,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn find_subcommand_allows_path_before_gcal() {
+    fn find_subcommand_allows_path_before_gcal_and_site() {
         assert_eq!(
             find_subcommand(&argv(&["~/todo", "gcal", "sync"])),
             Some(SubcommandPos {
@@ -891,6 +953,13 @@ mod tests {
             Some(SubcommandPos {
                 cmd: 2,
                 path: Some(1)
+            })
+        );
+        assert_eq!(
+            find_subcommand(&argv(&["~/todo", "site", "sync"])),
+            Some(SubcommandPos {
+                cmd: 1,
+                path: Some(0)
             })
         );
     }

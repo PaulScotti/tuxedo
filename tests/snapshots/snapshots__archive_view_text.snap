@@ -13,17 +13,17 @@ expression: buffer_to_text(&buf)
    +personal         1                                                                              
    +travel           1                                                                              
                                                                                                     
+ COMBOS                                                                                             
+   Paul+Personal     0                                                                              
+   Employees        15                                                                              
+   C-Suite           0                                                                              
+   No Context        1                                                                              
+                                                                   CALENDAR                         
  CONTEXTS                                                                                           
-   @errands          4                                                                              
+   @errands          4                                             gcal not loaded                  
    @home             4                                                                              
    @laptop           4                                                                              
    @phone            3                                                                              
-                                                                                                    
-                                                                                                    
-                                                                                                    
-                                                                                                    
-                                                                                                    
-                                                                                                    
                                                                                                     
                                                                                                     
                                                                                                     

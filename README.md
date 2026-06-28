@@ -240,6 +240,7 @@ tuxedo ls --json | jq .                              # machine-readable output
 | `listproj` | `lsprj` | | List all `+projects`. |
 | `listcon` | `lsc` | | List all `@contexts`. |
 | `gcal` | | `auth\|plan\|sync` | Authorize Google Calendar, preview numeric-priority due-task slots, or sync events. |
+| `site` | | `sync` | Generate and push the static GitHub Pages tasks view. |
 
 **Task numbers** are 1-based line numbers in the file, exactly as printed by
 `list` — stable regardless of how the list is filtered or sorted. `list`
@@ -284,6 +285,18 @@ priority `(1)` through `(9)` are scheduled inside 6:30 AM-10 PM; `l:` controls
 duration and defaults to 30 minutes. The TUI does not auto-sync after edits;
 press `C` or run `sync Google Calendar` from the command palette to sync
 manually.
+
+### Tasks website sync
+
+Press `V` in the TUI, run `sync tasks website` from the command palette, or run
+`tuxedo ~/todo site sync` to regenerate `paulscotti.github.io/tasks` and one
+context page per `@context` (`/tasks/paul`, `/tasks/tanishq`, …). The export is
+static HTML grouped by tuxedo's due-date buckets and priority order, with a
+short note that `(A)` is the top priority marker. Tasks containing `@Personal`
+are excluded from every generated page. Tuxedo commits only the generated
+`tasks/` tree and pushes directly to the website repo's active publishing
+branch. Override the repo path with `TUXEDO_TASKS_SITE_REPO` if the checkout
+moves.
 
 **Differences from todo.txt-cli:** `do` marks a task complete but does **not**
 auto-archive it — completed tasks stay in the file until you run `archive` (or
@@ -355,6 +368,9 @@ toggle_line_num   = "L"
 # System
 open_command_palette = [":", "Ctrl-P"]
 open_share           = "s"
+sync_calendar        = "C"
+sync_tasks_site      = "V"
+toggle_mouse_capture = "Backslash"
 open_help            = "?"
 open_settings        = ","
 escape_stack         = "Esc"
@@ -436,9 +452,13 @@ The modal keys below apply in Normal mode:
 | `v` | enter visual / multi-select; `space` toggles a row |
 | `x` / `dd` (in visual) | bulk-complete / bulk-delete the selection |
 | `l` | list (default) view |
-| `a` | toggle archive view |
+| `a` | toggle archive view for all archived completed tasks |
 | `A` | archive completed tasks → `done.txt` |
-| `H` | toggle showing done tasks in the main list |
+| `H` | toggle completed tasks in the main list: TODAY copy plus recent DONE section |
+
+Completed tasks remain visible in the DONE section for ten days after their
+completion date; older completed tasks are hidden from the main list and belong
+in the archive view.
 
 ### Layout & theme
 
@@ -457,6 +477,8 @@ The modal keys below apply in Normal mode:
 | `:` / `Ctrl-P` | command palette |
 | `s` | share capture QR (phone PWA) |
 | `C` | sync Google Calendar |
+| `V` | sync static tasks website |
+| `\` | toggle terminal mouse capture; off allows native drag-to-select |
 | `?` | help overlay |
 | `,` | settings overlay |
 | `q` | quit |
@@ -471,9 +493,10 @@ modern xterm; tmux when `set -g set-clipboard on`). Older terminals will
 silently ignore the keystroke.
 
 Native terminal drag-to-select is enabled by default so you can select visible
-text with the mouse and copy it into other apps. If you want tuxedo to capture
-mouse clicks and scroll events instead, launch with `TUXEDO_MOUSE_CAPTURE=1`;
-native drag selection is terminal-owned again when that variable is unset.
+text with the mouse and copy it into other apps. Press `\` inside tuxedo to
+toggle terminal mouse capture on or off; capture on enables tuxedo click/scroll
+handling, while capture off returns drag selection to the terminal. Launch with
+`TUXEDO_MOUSE_CAPTURE=1` if you want capture on at startup.
 
 ## todo.txt format
 
@@ -537,7 +560,7 @@ Recognized vocabulary:
 - **Recurrence** — `daily`, `weekly`, `biweekly`, `monthly`, `yearly`, `annually`, `every monday`, `every 2 weeks`, `every other friday`, `every business day`.
 - **Threshold** — `show 3 days before due`, `2 weeks before due`.
 - **Projects / contexts** — prose form `project home` and `context bank`, or the standard `+home` / `@bank` sigils.
-- **Priority** — `priority 1` through `priority 9`, `high priority` → A, `medium priority` → B, `low priority` → C, or `priority A`.
+- **Priority** — `priority 1` through `priority 9`, `high priority` → A, `medium priority` → B, `low priority` → C, `priority A`, or the word `waiting` → W.
 
 Parsing is rule-based and runs locally — no network calls, no API key. If
 the buffer already contains a `due:`, `rec:`, or `t:` token, tuxedo assumes
@@ -593,9 +616,9 @@ if a producer must be serialized with the TUI drain.
 ## Configuration
 
 Persisted to `${XDG_CONFIG_HOME:-$HOME/.config}/tuxedo/config.toml`. Cycling
-theme, density, or sort, and toggling sidebars / line-numbers / done-visibility
-all update the file. Unknown keys are ignored, so older binaries don't break
-on newer files.
+theme, density, or sort, and toggling sidebars / line-numbers / today-done
+visibility all update the file. Unknown keys are ignored, so older binaries
+don't break on newer files.
 
 Two additional keys, `share_token` and `share_port`, are written by the
 [phone capture](#phone-capture) server on first use. Treat `share_token`

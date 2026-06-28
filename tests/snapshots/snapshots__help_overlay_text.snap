@@ -1,37 +1,36 @@
 ---
 source: tests/snapshots.rs
-assertion_line: 233
 expression: buffer_to_text(&buf)
 ---
- FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  15 tas DETAIL                           
+ FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  18 tas DETAIL                           
      ┌ tuxedo · help ─────────────────────────────────────────────────────────────────────────┐     
  PROJ│  NAVIGATION                                  VIEW                                      │     
    +w│    j / ↓             next task                 /                 fuzzy search          │     
    +h│    k / ↑             previous task             fp / fc           filter project/context│     
    +f│    gg                first task                ff / fs           saved filter pick/save│     
    +h│    G                 last task                 S                 cycle sort            │     
-   +l│    Ctrl-d / Ctrl-u   page down / up            v                 visual / multi-select │     
-   +p│                                                l                 list view             │     
-   +t│  EDITING                                       a                 archive view          │     
-     │    n                 new task                  A                 archive completed     │rd   
- CONT│    e                 edit line (normal)        H                 show done in list     │     
-   @e│    i                 edit line (insert)        F                 show future in list   │     
-   @h│    r                 reschedule task           [ / ]             toggle filter / detail│     
-   @l│    x                 toggle complete           T                 cycle theme           │     
-   @p│    dd                delete task               D                 cycle density         │     
-     │    1-9               set numeric priority      L                 toggle line numbers   │     
-     │    W                 set waiting priority                                              │     
-     │    p                 cycle priority A→B→C→·  SYSTEM                                    │     
-     │    c                 add/remove context        : / Ctrl-P        command palette       │     
-     │    +                 add project               s                 share capture QR      │     
-     │    yy                copy line to clipboard    C                 sync Google Calendar  │     
-     │    yb                copy body only            ? / ,             help / settings       │     
-     │    u                 undo                      q                 quit                  │     
+   +l│    Ctrl-d / Ctrl-u   page down / up            v / space         visual / select row   │     
+   +p│                                                l / a             list / archive view   │     
+   +t│  EDITING                                       A                 archive completed     │     
+     │    n                 new task                  H / F             done section / future │rd   
+ COMB│    e / i             edit normal / insert      [ / ]             toggle filter / detail│     
+   Pa│    r                 reschedule task           T                 theme picker          │     
+   Em│    x / dd            complete / delete         D / L             density / line nums   │     
+   C-│    1-9 / W           priority / waiting                                                │     
+   No│    p                 cycle priority A→B→C→·  SYSTEM                                    │     
+     │    c / +             context / project         : / Ctrl-P        command palette       │     
+ CONT│    yy / yb           copy line / body          s                 share capture QR      │     
+   @e│    u                 undo                      C                 sync Google Calendar  │     
+   @h│                                                V                 sync tasks website    │     
+   @l│                                                \                 toggle mouse capture  │     
+   @p│                                                ? / , / q         help / settings / quit│     
      │────────────────────────────────────────────────────────────────────────────────────────│     
      │  FORMAT                                                                                │     
-     │    (1) / (A)         priority 1-9 / A-Z        due:YYYY-MM-DD    due date              │     
-     │    YYYY-MM-DD        creation / done date      l:30m / l:1h      task length           │     
-     │    +project          project tag(s)            rec:[+]Nu         recur; + anchors due  │     
+     │    (1)-(9)           numeric priority          due:YYYY-MM-DD    due date              │     
+     │    (A)-(Z)           letter priority           t:YYYY-MM-DD      show-after threshold  │     
+     │    (W)               waiting bucket            l:30m / l:1h      task length           │     
+     │    YYYY-MM-DD        creation / done date      rec:+1d           strict recurrence     │     
+     │    +project          project tag(s)            x DATE BODY       completed task prefix │     
      └────────────────────────────────────────────────────────────────────────────────────────┘     
                                                                                                     
- HELP   ? close help                                         15 open · 2026-05-06 · tuxedo 2026.6.3
+ HELP   ? close help                                         18 open · 2026-05-06 · tuxedo 2026.6.3

@@ -267,6 +267,7 @@ fn parse_named_key(text: &str) -> Option<KeyCode> {
         "insert" | "ins" => Some(KeyCode::Insert),
         "esc" | "escape" => Some(KeyCode::Esc),
         "space" => Some(KeyCode::Char(' ')),
+        "backslash" | "\\" => Some(KeyCode::Char('\\')),
         _ if lower.len() > 1 && lower.starts_with('f') => {
             lower[1..].parse::<u8>().ok().and_then(|n| {
                 if (1..=24).contains(&n) {
@@ -394,6 +395,7 @@ mod tests {
             begin_add = "N"
             open_command_palette = "Ctrl-P"
             half_page_down = "Page-Down"
+            toggle_mouse_capture = "Backslash"
             "#,
         );
         let mut chord = Chord::default();
@@ -427,6 +429,10 @@ mod tests {
                 &mut chord,
             ),
             Some(ResolvedKey::Action(Action::HalfPageDown))
+        );
+        assert_eq!(
+            bindings.resolve_normal(key('\\'), &mut chord),
+            Some(ResolvedKey::Action(Action::ToggleMouseCapture))
         );
     }
 

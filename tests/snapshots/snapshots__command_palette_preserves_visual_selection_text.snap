@@ -1,9 +1,8 @@
 ---
 source: tests/snapshots.rs
-assertion_line: 226
 expression: buffer_to_text(&buf)
 ---
- FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  15 tas DETAIL                           
+ FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  18 tas DETAIL                           
                                                                                                     
  PROJECTS                  (2)  PRIORITY A  ────────────────────── priority  (A)                    
    +work             4      1 [x] ▸ (A) Finish Q2 board deck +work created   2026-05-01             
@@ -14,17 +13,17 @@ expression: buffer_to_text(&buf)
    +personal        │──────────────────────────────────────────────────────────│                    
    +travel          │ ▶ new task                                             n │                    
                     │   edit current task (normal mode)                      e │1 Finish Q2 board   
- CONTEXTS           │   edit current task (insert mode)                      i │aptop               
-   @errands         │   toggle complete                                      x │6                   
-   @home            │   delete task                                         dd │                    
-   @laptop          │   cycle priority                                       p │                    
-   @phone           │   add project to current task                          + │                    
+ COMBOS             │   edit current task (insert mode)                      i │aptop               
+   Paul+Personal    │   toggle complete                                      x │6                   
+   Employees        │   delete task                                         dd │                    
+   C-Suite          │   cycle priority                                       p │                    
+   No Context       │   add project to current task                          + │                    
                     │   add or remove context on current task                c │                    
-                    │   copy line to clipboard                              yy │                    
-                    │   copy body to clipboard                              yb │                    
-                    │   undo                                                 u │                    
-                    │   cursor down                                      j / ↓ │                    
-                    │   cursor up                                        k / ↑ │                    
+ CONTEXTS           │   copy line to clipboard                              yy │                    
+   @errands         │   copy body to clipboard                              yb │ed                  
+   @home            │   undo                                                 u │                    
+   @laptop          │   cursor down                                      j / ↓ │                    
+   @phone           │   cursor up                                        k / ↑ │                    
                     │   jump to first task                                  gg │                    
                     │   jump to last task                                    G │                    
                     │  ↑↓ / Ctrl-N/P navigate · Enter run · Esc cancel         │                    
@@ -34,4 +33,4 @@ expression: buffer_to_text(&buf)
                                                                                                     
                                                                                                     
                                                                                                     
- COMMAND   type to filter · Enter run · Esc canc15 open · 2 selected · 2026-05-06 · tuxedo 2026.6.3
+ COMMAND   type to filter · Enter run · Esc canc18 open · 2 selected · 2026-05-06 · tuxedo 2026.6.3

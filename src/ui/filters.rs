@@ -4,7 +4,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::app::{App, ordered_unique};
+use crate::app::{App, ContextGroup, ordered_unique};
+use crate::core::filter::context_group_matches;
 use crate::search::subseq_match_ci;
 use crate::theme::Theme;
 use crate::todo;
@@ -13,6 +14,7 @@ use crate::todo;
 pub enum FilterHit {
     Project(String),
     Context(String),
+    ContextGroup(ContextGroup),
     Saved { name: String, query: String },
 }
 
@@ -48,6 +50,27 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             let active = app.filter.project.as_deref() == Some(name.as_str());
             lines.push(filter_row(theme, "+", name, *count, active, theme.project));
         }
+    }
+    lines.push(line_pad(theme, vec![Span::raw(" ")]));
+    lines.push(line_pad(
+        theme,
+        vec![Span::styled(
+            " COMBOS",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )],
+    ));
+    for group in ContextGroup::all() {
+        let active = app.filter.context_group == Some(*group);
+        lines.push(filter_row(
+            theme,
+            "",
+            group.label(),
+            context_group_count(app, *group),
+            active,
+            theme.accent,
+        ));
     }
     lines.push(line_pad(theme, vec![Span::raw(" ")]));
     lines.push(line_pad(
@@ -122,6 +145,11 @@ fn row_hits(app: &App) -> Vec<Option<FilterHit>> {
         }
     }
     hits.push(None); // blank
+    hits.push(None); // COMBOS
+    for group in ContextGroup::all() {
+        hits.push(Some(FilterHit::ContextGroup(*group)));
+    }
+    hits.push(None); // blank
     hits.push(None); // CONTEXTS
     if contexts.is_empty() {
         hits.push(None);
@@ -143,6 +171,13 @@ fn row_hits(app: &App) -> Vec<Option<FilterHit>> {
         }
     }
     hits
+}
+
+fn context_group_count(app: &App, group: ContextGroup) -> usize {
+    app.tasks()
+        .iter()
+        .filter(|t| !t.done && context_group_matches(t, group))
+        .count()
 }
 
 fn filter_row<'a>(

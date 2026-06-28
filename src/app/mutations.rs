@@ -359,6 +359,18 @@ mod tests {
     }
 
     #[test]
+    fn add_from_draft_waiting_defaults_to_w_priority() {
+        let mut app = build_app("");
+        app.draft_set("waiting for Alice".into());
+        let outcome = app.add_from_draft();
+        assert_eq!(outcome, crate::app::AddOutcome::Saved);
+        assert_eq!(app.tasks().len(), 1);
+        assert_eq!(app.tasks()[0].priority, Some('W'));
+        assert_eq!(app.tasks()[0].contexts, vec!["Paul"]);
+        assert_eq!(app.tasks()[0].raw, "(W) 2026-05-06 waiting for Alice @Paul");
+    }
+
+    #[test]
     fn add_from_draft_keeps_explicit_context() {
         let mut app = build_app("");
         app.draft_set("Buy milk @errands".into());

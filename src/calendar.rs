@@ -257,6 +257,22 @@ mod tests {
     }
 
     #[test]
+    fn compound_length_controls_event_duration() {
+        let tasks = todo::parse_file(
+            "(6) lunch-yui-style roasted tomato sourdough due:2026-06-28 l:1h15m\n",
+        );
+
+        let plan = plan_due_tasks(&tasks, &[]);
+
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].duration_minutes, 75);
+        assert_eq!(
+            plan[0].end.unwrap() - plan[0].start.unwrap(),
+            Duration::minutes(75)
+        );
+    }
+
+    #[test]
     fn full_day_returns_unscheduled_event() {
         let tasks = todo::parse_file("(1) cannot fit due:2026-06-24 l:1h\n");
         let busy =

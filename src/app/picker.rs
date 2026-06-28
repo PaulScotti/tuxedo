@@ -40,6 +40,7 @@ impl App {
             .filter(|c| all.contains(c))
             .unwrap_or_else(|| all[0].clone());
         self.filter.context = Some(seed);
+        self.filter.context_group = None;
         self.cursor = 0;
         self.mode = Mode::PickContext;
         self.recompute_visible();
@@ -87,7 +88,10 @@ impl App {
     pub fn pick_cancel(&mut self) {
         match self.mode {
             Mode::PickProject => self.filter.project = None,
-            Mode::PickContext => self.filter.context = None,
+            Mode::PickContext => {
+                self.filter.context = None;
+                self.filter.context_group = None;
+            }
             Mode::PickSavedFilter => {
                 self.filter.search = self.saved_pick_restore.take().unwrap_or_default();
             }
@@ -117,6 +121,7 @@ impl App {
                     return;
                 }
                 self.filter.context = Some(step(&all, self.filter.context.as_deref(), forward));
+                self.filter.context_group = None;
                 self.cursor = 0;
                 self.recompute_visible();
                 self.flash_pick_context();

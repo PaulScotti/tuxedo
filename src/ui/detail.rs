@@ -1,28 +1,55 @@
+use chrono::{Local, NaiveDateTime, Timelike};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::app::App;
+use crate::app::{App, GcalTodayStatus};
+use crate::gcal::SyncedTaskEvent;
 use crate::theme::Theme;
 use crate::todo::Task;
 use crate::ui::task_row::{due_label, due_token_style, is_url_token, url_token_style};
+
+const CALENDAR_BLOCK_MINUTES: usize = 15;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme();
     super::fill_bg(frame, area, Style::default().bg(theme.panel));
 
+    let [detail_area, calendar_area] =
+        Layout::vertical([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)]).areas(area);
+    render_task_detail(frame, detail_area, app);
+    render_gcal_calendar(frame, calendar_area, app);
+}
+
+fn render_task_detail(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = app.theme();
     let task = app.cur_task();
     // Wrap to the actual pane width minus 1-char left padding and 1-char
     // safety margin on the right. Floor at 16 so a tiny pane still wraps.
     let wrap_w = (area.width as usize).saturating_sub(2).max(16);
-    let lines = build_lines(theme, task, app.today(), wrap_w);
+    let lines = build_detail_lines(theme, task, app.today(), wrap_w);
     let para = Paragraph::new(lines).style(Style::default().bg(theme.panel).fg(theme.fg));
     frame.render_widget(para, area);
 }
 
-fn build_lines<'a>(
+fn render_gcal_calendar(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = app.theme();
+    let width = area.width as usize;
+    let now = Local::now().naive_local();
+    let lines = build_gcal_lines(
+        theme,
+        app.gcal_today_status(),
+        app.gcal_today_events(),
+        now,
+        width,
+    );
+    let para = Paragraph::new(lines).style(Style::default().bg(theme.panel).fg(theme.fg));
+    frame.render_widget(para, area);
+}
+
+fn build_detail_lines<'a>(
     theme: &Theme,
     task: Option<&'a Task>,
     today: &'a str,
@@ -242,4 +269,213 @@ fn wrap_words(s: &str, width: usize) -> Vec<Vec<&str>> {
         out.push(acc);
     }
     out
+}
+
+fn build_gcal_lines(
+    theme: &Theme,
+    status: GcalTodayStatus<'_>,
+    events: &[SyncedTaskEvent],
+    now: NaiveDateTime,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    rows.push(padded_panel_line(
+        " CALENDAR",
+        width,
+        Style::default()
+            .fg(theme.dim)
+            .bg(theme.panel)
+            .add_modifier(Modifier::BOLD),
+    ));
+    rows.push(padded_panel_line(
+        " ",
+        width,
+        Style::default().fg(theme.fg).bg(theme.panel),
+    ));
+
+    match status {
+        GcalTodayStatus::Unloaded => {
+            rows.push(padded_panel_line(
+                " gcal not loaded",
+                width,
+                Style::default().fg(theme.dim).bg(theme.panel),
+            ));
+            return rows;
+        }
+        GcalTodayStatus::Loading if events.is_empty() => {
+            rows.push(padded_panel_line(
+                " loading synced tasks...",
+                width,
+                Style::default().fg(theme.dim).bg(theme.panel),
+            ));
+            return rows;
+        }
+        GcalTodayStatus::Loading => rows.push(padded_panel_line(
+            " refreshing synced tasks...",
+            width,
+            Style::default().fg(theme.dim).bg(theme.panel),
+        )),
+        GcalTodayStatus::Error(e) if events.is_empty() => {
+            rows.push(padded_panel_line(
+                &format!(
+                    " gcal unavailable: {}",
+                    truncate_chars(e, width.saturating_sub(19))
+                ),
+                width,
+                Style::default().fg(theme.overdue).bg(theme.panel),
+            ));
+            return rows;
+        }
+        GcalTodayStatus::Error(e) => rows.push(padded_panel_line(
+            &format!(
+                " gcal stale: {}",
+                truncate_chars(e, width.saturating_sub(13))
+            ),
+            width,
+            Style::default().fg(theme.overdue).bg(theme.panel),
+        )),
+        GcalTodayStatus::Ready => {}
+    }
+
+    if events.is_empty() {
+        rows.push(padded_panel_line(
+            " no synced tasks today",
+            width,
+            Style::default().fg(theme.dim).bg(theme.panel),
+        ));
+        return rows;
+    }
+
+    for event in events {
+        rows.extend(event_block_lines(theme, width, now, event));
+    }
+    rows
+}
+
+fn event_block_lines(
+    theme: &Theme,
+    width: usize,
+    now: NaiveDateTime,
+    event: &SyncedTaskEvent,
+) -> Vec<Line<'static>> {
+    let duration = event_duration_minutes(event);
+    let rows = duration.div_ceil(CALENDAR_BLOCK_MINUTES).max(1);
+    let past = event.end <= now;
+    let active = event.start <= now && now < event.end;
+    let style = if past {
+        Style::default()
+            .fg(theme.dim)
+            .bg(theme.panel)
+            .add_modifier(Modifier::DIM)
+    } else if active {
+        Style::default()
+            .fg(theme.fg)
+            .bg(theme.selected)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.fg).bg(theme.cursor)
+    };
+
+    let time = format!("{}-{}: ", format_time(event.start), format_time(event.end));
+    let title_width = width.saturating_sub(3).saturating_sub(time.chars().count());
+    let title = truncate_chars(&event.title, title_width);
+    let first = format!(" | {time}{title}");
+    let mut out = vec![padded_panel_line(&first, width, style)];
+    for _ in 1..rows {
+        out.push(padded_panel_line(" |", width, style));
+    }
+    out
+}
+
+fn event_duration_minutes(event: &SyncedTaskEvent) -> usize {
+    (event.end - event.start).num_minutes().max(1) as usize
+}
+
+fn format_time(dt: NaiveDateTime) -> String {
+    format!("{}:{:02}", dt.hour(), dt.minute())
+}
+
+fn padded_panel_line(text: &str, width: usize, style: Style) -> Line<'static> {
+    let mut s = truncate_chars(text, width);
+    let len = s.chars().count();
+    if len < width {
+        s.push_str(&" ".repeat(width - len));
+    }
+    Line::from(Span::styled(s, style))
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let count = s.chars().count();
+    if count <= max {
+        return s.to_string();
+    }
+    if max <= 3 {
+        return s.chars().take(max).collect();
+    }
+    let mut out: String = s.chars().take(max - 3).collect();
+    out.push_str("...");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dt(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn gcal_calendar_scales_blocks_in_fifteen_minute_rows() {
+        let events = vec![
+            SyncedTaskEvent {
+                key: "line:1:abc".to_string(),
+                title: "email back Alif for journal club / Journal".to_string(),
+                start: dt("2026-06-28 08:20"),
+                end: dt("2026-06-28 08:50"),
+            },
+            SyncedTaskEvent {
+                key: "line:2:def".to_string(),
+                title: "lunch-yui-style roasted tomato sourdough".to_string(),
+                start: dt("2026-06-28 09:00"),
+                end: dt("2026-06-28 10:15"),
+            },
+        ];
+
+        let lines = build_gcal_lines(
+            &crate::theme::MUTED,
+            GcalTodayStatus::Ready,
+            &events,
+            dt("2026-06-28 08:55"),
+            40,
+        );
+        let text: Vec<String> = lines.iter().map(line_text).collect();
+
+        assert!(
+            text.iter()
+                .any(|line| line.contains("8:20-8:50: email back Alif"))
+        );
+        assert!(!text.iter().any(|line| line.contains("now ")));
+
+        let half_hour_idx = text
+            .iter()
+            .position(|line| line.contains("8:20-8:50: email back Alif"))
+            .unwrap();
+        assert_eq!(text[half_hour_idx + 1].trim(), "|");
+
+        let seventy_five_min_idx = text
+            .iter()
+            .position(|line| line.contains("9:00-10:15: lunch-yui-style"))
+            .unwrap();
+        for offset in 1..=4 {
+            assert_eq!(text[seventy_five_min_idx + offset].trim(), "|");
+        }
+    }
 }

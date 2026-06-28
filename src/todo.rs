@@ -353,27 +353,47 @@ impl Task {
 pub const DEFAULT_LENGTH_MINUTES: u32 = 30;
 
 /// Parse the value portion of an `l:` tag into minutes. Accepted examples:
-/// `15m`, `30min`, `1h`, `2hours`. Returns `None` for zero, missing units, or
-/// malformed values.
+/// `15m`, `30min`, `1h`, `2hours`, `1h15m`. Returns `None` for zero, missing
+/// units, or malformed values.
 pub fn parse_length_minutes(raw: &str) -> Option<u32> {
-    let raw = raw.trim();
+    let raw = raw.trim().to_ascii_lowercase();
     if raw.is_empty() {
         return None;
     }
-    let split = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
-    if split == 0 || split == raw.len() {
-        return None;
+
+    let bytes = raw.as_bytes();
+    let mut total = 0u32;
+    let mut pos = 0usize;
+    let mut saw_component = false;
+
+    while pos < bytes.len() {
+        let number_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if number_start == pos {
+            return None;
+        }
+
+        let n: u32 = raw[number_start..pos].parse().ok()?;
+        let unit_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
+            pos += 1;
+        }
+        if unit_start == pos {
+            return None;
+        }
+
+        let minutes = match &raw[unit_start..pos] {
+            "m" | "min" | "mins" | "minute" | "minutes" => n,
+            "h" | "hr" | "hrs" | "hour" | "hours" => n.checked_mul(60)?,
+            _ => return None,
+        };
+        total = total.checked_add(minutes)?;
+        saw_component = true;
     }
-    let n: u32 = raw[..split].parse().ok()?;
-    if n == 0 {
-        return None;
-    }
-    let unit = raw[split..].to_ascii_lowercase();
-    match unit.as_str() {
-        "m" | "min" | "mins" | "minute" | "minutes" => Some(n),
-        "h" | "hr" | "hrs" | "hour" | "hours" => n.checked_mul(60),
-        _ => None,
-    }
+
+    (saw_component && total > 0).then_some(total)
 }
 
 /// True if `s` begins with a priority token such as `(A) ` or `(1) `.
@@ -555,6 +575,10 @@ mod tests {
         let t = parse_line("Send followup due:2026-06-24 l:15m").unwrap();
         assert_eq!(t.length.as_deref(), Some("15m"));
         assert_eq!(t.length_minutes(), 15);
+
+        let t = parse_line("Make lunch due:2026-06-28 l:1h15m").unwrap();
+        assert_eq!(t.length.as_deref(), Some("1h15m"));
+        assert_eq!(t.length_minutes(), 75);
     }
 
     #[test]
@@ -573,8 +597,13 @@ mod tests {
         assert_eq!(parse_length_minutes("30m"), Some(30));
         assert_eq!(parse_length_minutes("30min"), Some(30));
         assert_eq!(parse_length_minutes("2hours"), Some(120));
+        assert_eq!(parse_length_minutes("1h15m"), Some(75));
+        assert_eq!(parse_length_minutes("1h15min"), Some(75));
+        assert_eq!(parse_length_minutes("2hours30minutes"), Some(150));
         assert_eq!(parse_length_minutes("0m"), None);
+        assert_eq!(parse_length_minutes("0h0m"), None);
         assert_eq!(parse_length_minutes("30"), None);
+        assert_eq!(parse_length_minutes("1h15"), None);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 source: tests/snapshots.rs
 expression: buffer_to_text(&buf)
 ---
- FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  15 tas DETAIL                           
+ FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  18 tas DETAIL                           
                                                                                                     
  PROJECTS                  (2)  PRIORITY A  ────────────────────── priority  (A)                    
    +work             4      1 ▸ (A) Finish Q2 board deck +work @la created   2026-05-01             
@@ -13,24 +13,24 @@ expression: buffer_to_text(&buf)
    +personal         1      5   (B) Draft hiring rubric for senior RAW                              
    +travel           1     (2)  PRIORITY C  ──────────────────────                                  
                             6   (C) Pay quarterly estimated taxes  (A) 2026-05-01 Finish Q2 board   
- CONTEXTS                   7   (C) Order new running shoes +healt deck +work @laptop               
-   @errands          4     (8)┌ ADD TASK ────────────────────────────┐:2026-05-06                   
-   @home             4      8 │                                      │                              
-   @laptop           4      9 │  › edule team offsite +work @phone /█│                              
-   @phone            3     10 │  ok · 1 +project 1 @context          │                              
-                           11 │                                      │                              
-                           12 │  format: (A) Buy milk +shop @home due│                              
-                           13 │                                      │                              
-                           14 └──────────────────────────────────────┘                              
-                           15     ┌──────────────────────────────────────────────────────────┐      
-                                  │ ATTACH METADATA                                          │      
-                                  │  Due date    when this needs doing                  /due │      
-                                  │  Recurrence  repeat after completing                /rec │      
-                                  │  Threshold   hide until this date                     /t │      
+ COMBOS                     7   (C) Order new running shoes +healt deck +work @laptop               
+   Paul+Personal     0     (8)┌ ADD TASK ────────────────────────────┐:2026-05-06                   
+   Employees        15      8 │                                      │                              
+   C-Suite           0      9 │  › edule team offsite +work @phone /█│                              
+   No Context        1     10 │  ok · 1 +project 1 @context          │                              
+                           11 │                                      │ENDAR                         
+ CONTEXTS                  12 │  format: (A) Buy milk +shop @home due│                              
+   @errands          4     13 │                                      │l not loaded                  
+   @home             4     14 └──────────────────────────────────────┘                              
+   @laptop           4     15     ┌──────────────────────────────────────────────────────────┐      
+   @phone            3     (3)  DO│ ATTACH METADATA                                          │      
+                           16 ✓   │  Due date    when this needs doing                  /due │      
+                           17 ✓   │  Recurrence  repeat after completing                /rec │      
+                           18 ✓   │  Threshold   hide until this date                     /t │      
                                   │  Priority    A · B · C                             /prio │      
                                   │  + Project   attach to a project                   /proj │      
                                   │  @ Context   tool, place or person                  /ctx │      
                                   │                                                          │      
                                   │  ↑↓ pick · Enter insert · Esc dismiss · type to filter   │      
                                   └──────────────────────────────────────────────────────────┘      
- INSERT   Enter save · Esc normal                            15 open · 2026-05-06 · tuxedo 2026.6.3
+ INSERT   Enter save · Esc normal                            18 open · 2026-05-06 · tuxedo 2026.6.3

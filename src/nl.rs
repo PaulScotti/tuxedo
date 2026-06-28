@@ -63,6 +63,7 @@ pub fn try_parse(text: &str, today: NaiveDate) -> Option<ParsedNl> {
     pass_date(&mut scratch, &mut parsed, today, weekday_hint);
     pass_project_context(&mut scratch, &mut parsed);
     pass_priority(&mut scratch, &mut parsed);
+    pass_waiting_priority(&scratch, &mut parsed);
 
     parsed.body = scratch.remaining_cleaned();
 
@@ -207,6 +208,13 @@ fn contains_trigger(text: &str) -> bool {
     }
 
     false
+}
+
+pub fn contains_waiting_word(text: &str) -> bool {
+    ascii_lower(text)
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | '!' | '?')))
+        .any(|w| w == "waiting")
 }
 
 // ---------------------------------------------------------------------------
@@ -1074,6 +1082,18 @@ fn pass_priority(scratch: &mut Scratch, p: &mut ParsedNl) {
     }
 }
 
+fn pass_waiting_priority(scratch: &Scratch<'_>, p: &mut ParsedNl) {
+    if p.priority.is_some() {
+        return;
+    }
+    for word in &scratch.word_cache {
+        if scratch.is_live(word.0, word.1) && scratch.word_lc(*word) == "waiting" {
+            p.priority = Some('W');
+            return;
+        }
+    }
+}
+
 fn next_lc<'a>(scratch: &'a Scratch, words: &[(usize, usize)], i: usize) -> Option<&'a str> {
     words.get(i).map(|r| scratch.word_lc(*r))
 }
@@ -1322,6 +1342,27 @@ mod tests {
         assert_eq!(parsed.priority, Some('A'));
         assert_eq!(parsed.due, Some(d("2026-05-12")));
         assert_eq!(parsed.body, "Fix bug");
+    }
+
+    #[test]
+    fn waiting_word_defaults_to_waiting_priority_without_stripping_body() {
+        let today = d("2026-05-11");
+        let parsed = try_parse("waiting for Alice tomorrow", today).unwrap();
+        assert_eq!(parsed.priority, Some('W'));
+        assert_eq!(parsed.due, Some(d("2026-05-12")));
+        assert_eq!(parsed.body, "waiting for Alice");
+        assert_eq!(
+            format_as_todo_txt(&parsed),
+            "(W) waiting for Alice due:2026-05-12"
+        );
+    }
+
+    #[test]
+    fn explicit_priority_wins_over_waiting_word() {
+        let today = d("2026-05-11");
+        let parsed = try_parse("(1) waiting for Alice tomorrow", today).unwrap();
+        assert_eq!(parsed.priority, Some('1'));
+        assert_eq!(parsed.body, "waiting for Alice");
     }
 
     #[test]

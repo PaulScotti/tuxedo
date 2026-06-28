@@ -79,6 +79,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let gcal_suffix = app
         .gcal_sync_running()
         .then(|| " · gcal syncing".to_string());
+    let site_suffix = app
+        .site_sync_running()
+        .then(|| " · tasks site syncing".to_string());
+    let mouse_suffix = app
+        .mouse_capture_enabled()
+        .then(|| " · mouse capture".to_string());
     let right_text = right_parts.join(" · ");
 
     // Append a chord indicator (e.g. " g…") so two-key sequences like gg/dd/fp
@@ -99,7 +105,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         .as_deref()
         .map(|s| s.chars().count() as u16)
         .unwrap_or(0);
-    let right_w = right_text.chars().count() as u16 + update_w + gcal_w + 1;
+    let site_w = site_suffix
+        .as_deref()
+        .map(|s| s.chars().count() as u16)
+        .unwrap_or(0);
+    let mouse_w = mouse_suffix
+        .as_deref()
+        .map(|s| s.chars().count() as u16)
+        .unwrap_or(0);
+    let right_w = right_text.chars().count() as u16 + update_w + gcal_w + site_w + mouse_w + 1;
     let middle_w = area.width.saturating_sub(chip_w).saturating_sub(right_w);
 
     let [chip_area, mid_area, right_area] = Layout::horizontal([
@@ -139,6 +153,22 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         ));
     }
     if let Some(suffix) = gcal_suffix {
+        right_spans.push(Span::styled(
+            suffix,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(suffix) = site_suffix {
+        right_spans.push(Span::styled(
+            suffix,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(suffix) = mouse_suffix {
         right_spans.push(Span::styled(
             suffix,
             Style::default()

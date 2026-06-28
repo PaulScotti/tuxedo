@@ -117,6 +117,14 @@ pub struct SyncReport {
     pub unscheduled: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncedTaskEvent {
+    pub key: String,
+    pub title: String,
+    pub start: NaiveDateTime,
+    pub end: NaiveDateTime,
+}
+
 pub fn auth() -> Result<()> {
     let mut cfg = GcalConfig::load()?;
     cfg.require_oauth_client()?;
@@ -226,6 +234,46 @@ pub fn sync(tasks: &[Task], today: &str, source_path: &Path, dry_run: bool) -> R
         managed,
         dry_run,
     )
+}
+
+pub fn synced_today(today: &str) -> Result<Vec<SyncedTaskEvent>> {
+    let cfg = GcalConfig::load()?;
+    let client = Client::new();
+    let token = access_token(&client, &cfg)?;
+    let date = NaiveDate::parse_from_str(today, "%Y-%m-%d").context("parsing today")?;
+    let time_min = date.and_time(NaiveTime::MIN);
+    let time_max = date
+        .checked_add_days(Days::new(1))
+        .unwrap_or(date)
+        .and_time(NaiveTime::MIN);
+    let mut events: Vec<SyncedTaskEvent> = list_events(
+        &client,
+        &cfg,
+        &token,
+        &cfg.target_calendar_id,
+        time_min,
+        time_max,
+    )?
+    .into_iter()
+    .filter(GcalEvent::is_managed)
+    .filter_map(|event| {
+        let key = event.private_prop(KEY_PROP)?.to_string();
+        let interval = event.interval(&cfg)?;
+        (interval.start.date() == date).then_some(SyncedTaskEvent {
+            key,
+            title: event.summary.unwrap_or_else(|| "tuxedo task".to_string()),
+            start: interval.start,
+            end: interval.end,
+        })
+    })
+    .collect();
+    events.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then_with(|| a.end.cmp(&b.end))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    Ok(events)
 }
 
 fn sync_plan(
@@ -544,7 +592,7 @@ fn managed_events_by_key(events: Vec<GcalEvent>) -> HashMap<String, GcalEvent> {
     out
 }
 
-fn task_key(idx: usize, task: &Task) -> String {
+pub fn task_key(idx: usize, task: &Task) -> String {
     if let Some(uid) = kv_token(&task.raw, "uid") {
         format!("uid:{uid}")
     } else {
@@ -771,6 +819,7 @@ struct EventListResponse {
 #[serde(rename_all = "camelCase")]
 struct GcalEvent {
     id: Option<String>,
+    summary: Option<String>,
     status: Option<String>,
     transparency: Option<String>,
     start: Option<GcalDateTime>,

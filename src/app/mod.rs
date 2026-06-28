@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 
+use chrono::{Local, NaiveDateTime};
+
 use crate::config::Config;
 use crate::core::Store;
 use crate::core::outcome::{DrainReport, Reconcile};
@@ -44,8 +46,8 @@ pub use palette::CommandPaletteState;
 pub use prefs::{Layout, Prefs};
 pub use selection::Selection;
 pub use types::{
-    AUTOCOMPLETE_CAP, AddOutcome, Density, FLASH_TTL, Filter, LEADER_WINDOW, Mode, SavedFilter,
-    Sort, UNDO_LIMIT, View,
+    AUTOCOMPLETE_CAP, AddOutcome, ContextGroup, Density, FLASH_TTL, Filter, LEADER_WINDOW, Mode,
+    SavedFilter, Sort, UNDO_LIMIT, View,
 };
 pub use visibility::GroupKey;
 
@@ -97,6 +99,23 @@ pub struct App {
     /// Presence means a sync is in flight; drained each tick so the UI can
     /// show a progress indicator without blocking on network calls.
     gcal_sync: Option<Receiver<Result<crate::gcal::SyncReport, String>>>,
+    /// Read-only snapshot of tuxedo-managed Google Calendar events for
+    /// `today`, used by the detail sidebar calendar. Refreshed off-thread so
+    /// showing the sidebar does not block the TUI.
+    gcal_today_events: Vec<crate::gcal::SyncedTaskEvent>,
+    gcal_today_error: Option<String>,
+    gcal_today_loaded: bool,
+    gcal_today_refresh: Option<Receiver<Result<Vec<crate::gcal::SyncedTaskEvent>, String>>>,
+    /// Minute tick used to redraw calendar-active task styles while the TUI is
+    /// otherwise idle.
+    gcal_clock_tick: i64,
+    /// Receiver for a static tasks website sync started from the TUI.
+    /// This writes the generated pages, commits them, and pushes the website
+    /// repo off-thread so the terminal stays responsive.
+    site_sync: Option<Receiver<Result<crate::site::SiteSyncReport, String>>>,
+    /// Whether terminal mouse capture is currently active. When false, the
+    /// terminal owns drag selection so visible text can be copied normally.
+    mouse_capture: bool,
     /// User-named saved searches, loaded from config at startup and
     /// upserted via `fs`. Recalled with the `ff` picker.
     pub saved_filters: Vec<SavedFilter>,
@@ -173,6 +192,13 @@ impl App {
             latest_version: None,
             update_check: None,
             gcal_sync: None,
+            gcal_today_events: Vec::new(),
+            gcal_today_error: None,
+            gcal_today_loaded: false,
+            gcal_today_refresh: None,
+            gcal_clock_tick: calendar_clock_tick(),
+            site_sync: None,
+            mouse_capture: false,
             saved_filters,
             saved_pick_restore: None,
             saved_pick_idx: 0,
@@ -301,6 +327,7 @@ impl App {
                     report.deleted,
                     report.unscheduled
                 ));
+                self.start_gcal_today_refresh();
                 true
             }
             Ok(Err(e)) => {
@@ -319,6 +346,149 @@ impl App {
 
     pub fn gcal_sync_running(&self) -> bool {
         self.gcal_sync.is_some()
+    }
+
+    pub fn ensure_gcal_today_loaded(&mut self) {
+        if self.gcal_today_loaded || self.gcal_today_refresh.is_some() {
+            return;
+        }
+        self.start_gcal_today_refresh();
+    }
+
+    pub fn start_gcal_today_refresh(&mut self) {
+        if self.gcal_today_refresh.is_some() {
+            return;
+        }
+        let today = self.store.today().to_string();
+        let (tx, rx) = channel();
+        self.gcal_today_error = None;
+        self.gcal_today_refresh = Some(rx);
+        thread::spawn(move || {
+            let result = crate::gcal::synced_today(&today).map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        });
+    }
+
+    pub fn poll_gcal_today_refresh(&mut self) -> bool {
+        let result = match &self.gcal_today_refresh {
+            Some(rx) => rx.try_recv(),
+            None => return false,
+        };
+        match result {
+            Ok(Ok(events)) => {
+                self.gcal_today_events = events;
+                self.gcal_today_error = None;
+                self.gcal_today_loaded = true;
+                self.gcal_today_refresh = None;
+                true
+            }
+            Ok(Err(e)) => {
+                self.gcal_today_error = Some(e);
+                self.gcal_today_loaded = true;
+                self.gcal_today_refresh = None;
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.gcal_today_error =
+                    Some("gcal calendar refresh failed: worker disconnected".to_string());
+                self.gcal_today_loaded = true;
+                self.gcal_today_refresh = None;
+                true
+            }
+        }
+    }
+
+    pub fn poll_gcal_clock(&mut self) -> bool {
+        if !self.prefs.layout.right && self.gcal_today_events.is_empty() {
+            return false;
+        }
+        let tick = calendar_clock_tick();
+        if tick == self.gcal_clock_tick {
+            return false;
+        }
+        self.gcal_clock_tick = tick;
+        true
+    }
+
+    pub fn gcal_today_events(&self) -> &[crate::gcal::SyncedTaskEvent] {
+        &self.gcal_today_events
+    }
+
+    pub fn task_has_current_gcal_event_at(&self, abs: usize, now: NaiveDateTime) -> bool {
+        let Some(task) = self.store.tasks().get(abs) else {
+            return false;
+        };
+        let key = crate::gcal::task_key(abs, task);
+        let title = crate::todo::body_only(&task.raw);
+        self.gcal_today_events.iter().any(|event| {
+            event.start <= now
+                && now < event.end
+                && (event.key == key || event.title.trim() == title)
+        })
+    }
+
+    pub fn gcal_today_status(&self) -> GcalTodayStatus<'_> {
+        if self.gcal_today_refresh.is_some() {
+            GcalTodayStatus::Loading
+        } else if let Some(e) = self.gcal_today_error.as_deref() {
+            GcalTodayStatus::Error(e)
+        } else if self.gcal_today_loaded {
+            GcalTodayStatus::Ready
+        } else {
+            GcalTodayStatus::Unloaded
+        }
+    }
+
+    /// Drain an explicit static tasks website sync started from the TUI.
+    /// Returns true when a completion flash should redraw.
+    pub fn poll_site_sync(&mut self) -> bool {
+        let result = match &self.site_sync {
+            Some(rx) => rx.try_recv(),
+            None => return false,
+        };
+        match result {
+            Ok(Ok(report)) => {
+                self.site_sync = None;
+                if report.committed {
+                    self.flash(format!(
+                        "tasks site synced: {} tasks, {} contexts, pushed {}",
+                        report.tasks,
+                        report.contexts,
+                        report.commit.as_deref().unwrap_or("commit")
+                    ));
+                } else {
+                    self.flash(format!(
+                        "tasks site unchanged; no push ({} tasks, {} contexts)",
+                        report.tasks, report.contexts
+                    ));
+                }
+                true
+            }
+            Ok(Err(e)) => {
+                self.site_sync = None;
+                self.flash(format!("tasks site sync failed: {e}"));
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.site_sync = None;
+                self.flash("tasks site sync failed: worker disconnected");
+                true
+            }
+        }
+    }
+
+    pub fn site_sync_running(&self) -> bool {
+        self.site_sync.is_some()
+    }
+
+    pub fn mouse_capture_enabled(&self) -> bool {
+        self.mouse_capture
+    }
+
+    pub fn set_mouse_capture_enabled(&mut self, enabled: bool) {
+        self.mouse_capture = enabled;
     }
 
     /// Returns the latest known release tag *if* it is strictly newer than
@@ -438,6 +608,27 @@ impl App {
         });
     }
 
+    pub fn sync_site_now(&mut self) {
+        if self.site_sync.is_some() {
+            self.flash("tasks site sync already running");
+            return;
+        }
+        if !self.check_external_changes() {
+            self.flash("tasks site sync skipped: file changed; press V again");
+            return;
+        }
+        let tasks = self.store.tasks().to_vec();
+        let today = self.store.today().to_string();
+        let source_path = self.store.file_path().to_path_buf();
+        let (tx, rx) = channel();
+        self.site_sync = Some(rx);
+        self.flash("tasks site syncing...");
+        thread::spawn(move || {
+            let result = crate::site::sync(&tasks, &today, &source_path).map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        });
+    }
+
     /// Read-only view of the parsed task list. Mutations go through
     /// dedicated methods so history/persist/visible-cache stay coherent.
     pub fn tasks(&self) -> &[Task] {
@@ -551,6 +742,15 @@ impl App {
     /// Set or clear the active context filter. `None` removes it.
     pub fn set_context_filter(&mut self, context: Option<String>) {
         self.filter.context = context;
+        self.filter.context_group = None;
+        self.cursor = 0;
+        self.recompute_visible();
+    }
+
+    /// Set or clear the active combo context filter. `None` removes it.
+    pub fn set_context_group_filter(&mut self, group: Option<ContextGroup>) {
+        self.filter.context = None;
+        self.filter.context_group = group;
         self.cursor = 0;
         self.recompute_visible();
     }
@@ -563,6 +763,7 @@ impl App {
     pub fn refresh_today(&mut self, now: String) -> bool {
         if self.store.set_today(now) {
             self.recompute_visible();
+            self.start_gcal_today_refresh();
             true
         } else {
             false
@@ -648,4 +849,55 @@ impl App {
         self.apply_drain(report);
         matches!(reconcile, Reconcile::Unchanged)
     }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::app::test_support::build_app;
+
+    fn dt(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    #[test]
+    fn task_has_current_gcal_event_matches_synced_key_and_window() {
+        let mut app = build_app("Call dentist due:2026-05-06\nOther task due:2026-05-06\n");
+        let key = crate::gcal::task_key(0, &app.store.tasks()[0]);
+        app.gcal_today_events = vec![crate::gcal::SyncedTaskEvent {
+            key,
+            title: "Call dentist".to_string(),
+            start: dt("2026-05-06 09:00"),
+            end: dt("2026-05-06 09:30"),
+        }];
+
+        assert!(app.task_has_current_gcal_event_at(0, dt("2026-05-06 09:15")));
+        assert!(!app.task_has_current_gcal_event_at(0, dt("2026-05-06 09:30")));
+        assert!(!app.task_has_current_gcal_event_at(1, dt("2026-05-06 09:15")));
+    }
+
+    #[test]
+    fn task_has_current_gcal_event_falls_back_to_title_for_old_keys() {
+        let mut app = build_app("Call dentist due:2026-05-06\n");
+        app.gcal_today_events = vec![crate::gcal::SyncedTaskEvent {
+            key: "line:999:old-key".to_string(),
+            title: "Call dentist".to_string(),
+            start: dt("2026-05-06 09:00"),
+            end: dt("2026-05-06 09:30"),
+        }];
+
+        assert!(app.task_has_current_gcal_event_at(0, dt("2026-05-06 09:15")));
+    }
+}
+
+pub enum GcalTodayStatus<'a> {
+    Unloaded,
+    Loading,
+    Ready,
+    Error(&'a str),
+}
+
+fn calendar_clock_tick() -> i64 {
+    Local::now().timestamp() / 60
 }

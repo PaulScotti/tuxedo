@@ -101,13 +101,15 @@ pub fn finalize_line(text: &str, today_str: &str) -> Result<todo::Task, todo::Pa
     if text.is_empty() {
         return Err(todo::ParseError::Empty);
     }
-    let final_text = if !todo::starts_with_priority(text)
-        && !todo::starts_with_iso_date(text)
-        && !text.starts_with("x ")
-    {
-        format!("{today_str} {text}")
-    } else {
-        text.to_string()
+    let is_done = text.starts_with("x ");
+    let has_priority = todo::starts_with_priority(text);
+    let has_created_date = todo::starts_with_iso_date(text);
+    let default_waiting = !is_done && !has_priority && nl::contains_waiting_word(text);
+    let final_text = match (default_waiting, has_created_date, is_done) {
+        (true, true, _) => format!("(W) {text}"),
+        (true, false, false) => format!("(W) {today_str} {text}"),
+        (false, false, false) if !has_priority => format!("{today_str} {text}"),
+        _ => text.to_string(),
     };
     todo::parse_line(&final_text)
 }
@@ -207,6 +209,30 @@ mod tests {
         let task = canonicalize_line("(A) urgent thing", today()).unwrap();
         assert_eq!(task.priority, Some('A'));
         assert!(task.created_date.is_none());
+    }
+
+    #[test]
+    fn canonicalize_defaults_waiting_word_to_w_priority() {
+        let task = canonicalize_line("waiting for Alice", today()).unwrap();
+        assert_eq!(task.priority, Some('W'));
+        assert_eq!(task.created_date.as_deref(), Some("2026-05-13"));
+        assert_eq!(task.raw, "(W) 2026-05-13 waiting for Alice");
+    }
+
+    #[test]
+    fn canonicalize_waiting_preserves_existing_date_and_due() {
+        let task = canonicalize_line("2026-05-01 waiting on Bob due:2026-06-01", today()).unwrap();
+        assert_eq!(task.priority, Some('W'));
+        assert_eq!(task.created_date.as_deref(), Some("2026-05-01"));
+        assert_eq!(task.due.as_deref(), Some("2026-06-01"));
+        assert_eq!(task.raw, "(W) 2026-05-01 waiting on Bob due:2026-06-01");
+    }
+
+    #[test]
+    fn canonicalize_waiting_keeps_explicit_priority() {
+        let task = canonicalize_line("(1) waiting for Alice", today()).unwrap();
+        assert_eq!(task.priority, Some('1'));
+        assert_eq!(task.raw, "(1) waiting for Alice");
     }
 
     #[test]

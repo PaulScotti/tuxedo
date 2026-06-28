@@ -56,7 +56,7 @@ impl App {
 
         filter::sort_by_prefs(&mut idxs, tasks, self.prefs.sort, today);
 
-        let groups: Vec<GroupKey> = match self.prefs.sort {
+        let mut groups: Vec<GroupKey> = match self.prefs.sort {
             Sort::File => vec![GroupKey::None; idxs.len()],
             Sort::Priority => idxs
                 .iter()
@@ -67,6 +67,35 @@ impl App {
                 .map(|&i| GroupKey::ListDue(filter::due_bucket(&tasks[i], today)))
                 .collect(),
         };
+
+        if self.prefs.show_done {
+            let mut done_idxs: Vec<usize> = (0..tasks.len())
+                .filter(|&i| {
+                    filter::done_bucket_predicate(
+                        &tasks[i],
+                        self.prefs.show_done,
+                        self.prefs.show_future,
+                        today,
+                        &self.filter,
+                        needle,
+                    )
+                })
+                .collect();
+            done_idxs.sort_by(|&a, &b| {
+                tasks[b]
+                    .done_date
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(tasks[a].done_date.as_deref().unwrap_or(""))
+                    .then_with(|| a.cmp(&b))
+            });
+            groups.extend(std::iter::repeat_n(
+                GroupKey::ListDue(ListDueBucket::Done),
+                done_idxs.len(),
+            ));
+            idxs.extend(done_idxs);
+        }
+
         self.visible_groups = groups;
         self.visible_cache = idxs;
     }
@@ -243,6 +272,54 @@ mod tests {
         app.prefs.show_future = true;
         app.recompute_visible();
         assert_eq!(app.visible_indices().len(), 1);
+    }
+
+    #[test]
+    fn show_done_keeps_today_copy_and_appends_recent_done_bucket() {
+        let raw = "x 2026-05-06 2026-05-01 done today due:2026-05-06\n\
+                   x 2026-05-05 2026-05-01 done yesterday due:2026-05-05\n\
+                   x 2026-05-03 2026-05-01 done no due\n\
+                   x 2026-04-25 2026-04-01 old done today due:2026-05-06\n\
+                   pending due:2026-05-05\n";
+        let mut app = build_app(raw);
+        app.prefs.sort = Sort::Due;
+        app.prefs.show_done = true;
+        app.recompute_visible();
+
+        let visible = app
+            .visible_indices()
+            .iter()
+            .map(|&i| app.tasks()[i].raw.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            visible,
+            vec![
+                "pending due:2026-05-05",
+                "x 2026-05-06 2026-05-01 done today due:2026-05-06",
+                "x 2026-05-06 2026-05-01 done today due:2026-05-06",
+                "x 2026-05-05 2026-05-01 done yesterday due:2026-05-05",
+                "x 2026-05-03 2026-05-01 done no due",
+            ]
+        );
+        assert_eq!(
+            app.visible_groups(),
+            &[
+                GroupKey::ListDue(ListDueBucket::Overdue),
+                GroupKey::ListDue(ListDueBucket::Today),
+                GroupKey::ListDue(ListDueBucket::Done),
+                GroupKey::ListDue(ListDueBucket::Done),
+                GroupKey::ListDue(ListDueBucket::Done),
+            ]
+        );
+
+        app.prefs.show_done = false;
+        app.recompute_visible();
+        let visible = app
+            .visible_indices()
+            .iter()
+            .map(|&i| app.tasks()[i].raw.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(visible, vec!["pending due:2026-05-05"]);
     }
 
     #[test]

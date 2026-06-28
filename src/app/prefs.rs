@@ -56,7 +56,7 @@ impl Prefs {
                 line_num: cfg.show_line_num.unwrap_or(true),
                 status_bar: cfg.show_status_bar.unwrap_or(true),
             },
-            show_done: cfg.show_done.unwrap_or(false),
+            show_done: cfg.show_done.unwrap_or(true),
             show_future: cfg.show_future.unwrap_or(false),
             hidden_keys: cfg.hidden_keys,
         }
@@ -159,5 +159,6 @@ mod tests {
         assert_eq!(prefs.sort, Sort::Due);
         assert!(prefs.layout.left);
         assert!(!prefs.layout.right);
+        assert!(prefs.show_done);
     }
 }

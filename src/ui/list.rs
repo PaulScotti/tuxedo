@@ -43,6 +43,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let groups = app.visible_groups();
     let mut lines: Vec<Line> = Vec::new();
     let mut cursor_line: Option<usize> = None;
+    let now = chrono::Local::now().naive_local();
 
     if visible.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -74,6 +75,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 multi_mode: app.effective_mode() == Mode::Visual,
                 multi_checked: app.selection.is_selected(abs),
                 selected: app.selection.is_selected(abs),
+                calendar_active: app.task_has_current_gcal_event_at(abs, now),
                 show_line_num: app.prefs.layout.line_num,
                 match_term: if app.filter.search.is_empty() {
                     None
@@ -246,6 +248,7 @@ fn due_bucket_color(theme: &Theme, b: ListDueBucket) -> Color {
         ListDueBucket::Later => theme.accent,
         ListDueBucket::NoDue => theme.dim,
         ListDueBucket::Waiting => theme.dim,
+        ListDueBucket::Done => theme.done,
     }
 }
 

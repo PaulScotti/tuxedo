@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 
 use chrono::{Datelike, Days, NaiveDate};
 
-use crate::app::{Filter, Sort};
+use crate::app::{ContextGroup, Filter, Sort};
 use crate::search::subseq_match_ci;
 use crate::threshold;
 use crate::todo::{self, Task};
@@ -25,6 +25,7 @@ pub enum ListDueBucket {
     Later,
     NoDue,
     Waiting,
+    Done,
 }
 
 impl ListDueBucket {
@@ -37,6 +38,7 @@ impl ListDueBucket {
             ListDueBucket::Later => "LATER",
             ListDueBucket::NoDue => "NO DUE DATE",
             ListDueBucket::Waiting => "WAITING",
+            ListDueBucket::Done => "DONE",
         }
     }
 }
@@ -100,6 +102,11 @@ pub fn passes_user_filter(t: &Task, filter: &Filter, needle: Option<&str>) -> bo
     {
         return false;
     }
+    if let Some(g) = filter.context_group
+        && !context_group_matches(t, g)
+    {
+        return false;
+    }
     if let Some(needle) = needle {
         let body = todo::body_after_priority(&t.raw);
         if subseq_match_ci(body, needle).is_none() {
@@ -107,6 +114,22 @@ pub fn passes_user_filter(t: &Task, filter: &Filter, needle: Option<&str>) -> bo
         }
     }
     true
+}
+
+pub fn context_group_matches(t: &Task, group: ContextGroup) -> bool {
+    let has = |needle: &str| t.contexts.iter().any(|c| context_eq(c, needle));
+    match group {
+        ContextGroup::PaulPersonal => has("Paul") || has("Personal"),
+        ContextGroup::Employees => {
+            !t.contexts.is_empty() && !has("Paul") && !has("Personal") && !has("Tanishq")
+        }
+        ContextGroup::CSuite => has("Paul") || has("Tanishq"),
+        ContextGroup::NoContext => t.contexts.is_empty(),
+    }
+}
+
+fn context_eq(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
 }
 
 pub fn list_predicate(
@@ -117,7 +140,51 @@ pub fn list_predicate(
     filter: &Filter,
     needle: Option<&str>,
 ) -> bool {
-    if t.done && !show_done {
+    if t.done {
+        if !show_done || !done_is_recent(t, today) {
+            return false;
+        }
+        if due_bucket(t, today) != ListDueBucket::Today {
+            return false;
+        }
+    }
+    if !show_future && is_future_threshold(t, today) {
+        return false;
+    }
+    passes_user_filter(t, filter, needle)
+}
+
+/// Completed tasks stay in the normal list/export for ten days after their
+/// completion date. Unknown or malformed done dates remain visible rather than
+/// disappearing silently.
+pub fn done_is_recent(t: &Task, today: &str) -> bool {
+    if !t.done {
+        return false;
+    }
+    let Some(done) = t.done_date.as_deref() else {
+        return true;
+    };
+    let Ok(today) = NaiveDate::parse_from_str(today, "%Y-%m-%d") else {
+        return true;
+    };
+    let Ok(done) = NaiveDate::parse_from_str(done, "%Y-%m-%d") else {
+        return true;
+    };
+    let Some(cutoff) = today.checked_sub_days(Days::new(10)) else {
+        return true;
+    };
+    done >= cutoff
+}
+
+pub fn done_bucket_predicate(
+    t: &Task,
+    show_done: bool,
+    show_future: bool,
+    today: &str,
+    filter: &Filter,
+    needle: Option<&str>,
+) -> bool {
+    if !show_done || !done_is_recent(t, today) {
         return false;
     }
     if !show_future && is_future_threshold(t, today) {
@@ -277,5 +344,127 @@ mod tests {
                 "(W) waiting today due:2026-05-06",
             ]
         );
+    }
+
+    #[test]
+    fn list_predicate_only_shows_recent_done_tasks_due_today() {
+        let tasks = crate::todo::parse_file(
+            "x 2026-05-06 2026-05-01 done today due:2026-05-06\n\
+             x 2026-05-06 2026-05-01 done overdue due:2026-05-05\n\
+             x 2026-05-06 2026-05-01 done later due:2026-05-07\n\
+             x 2026-05-06 2026-05-01 done no due\n\
+             x 2026-04-25 2026-04-01 old done today due:2026-05-06\n\
+             pending overdue due:2026-05-05\n",
+        );
+        let filter = Filter::default();
+
+        assert!(list_predicate(
+            &tasks[0],
+            true,
+            false,
+            "2026-05-06",
+            &filter,
+            None
+        ));
+        for task in &tasks[1..5] {
+            assert!(!list_predicate(
+                task,
+                true,
+                false,
+                "2026-05-06",
+                &filter,
+                None
+            ));
+        }
+        assert!(!list_predicate(
+            &tasks[0],
+            false,
+            false,
+            "2026-05-06",
+            &filter,
+            None
+        ));
+        assert!(list_predicate(
+            &tasks[5],
+            false,
+            false,
+            "2026-05-06",
+            &filter,
+            None
+        ));
+    }
+
+    #[test]
+    fn done_bucket_predicate_shows_recent_completed_tasks() {
+        let tasks = crate::todo::parse_file(
+            "x 2026-05-06 2026-05-01 done today due:2026-05-06\n\
+             x 2026-05-03 2026-05-01 done no due\n\
+             x 2026-04-25 2026-04-01 old done due:2026-05-06\n\
+             pending due:2026-05-06\n",
+        );
+        let filter = Filter::default();
+
+        assert!(done_bucket_predicate(
+            &tasks[0],
+            true,
+            false,
+            "2026-05-06",
+            &filter,
+            None
+        ));
+        assert!(done_bucket_predicate(
+            &tasks[1],
+            true,
+            false,
+            "2026-05-06",
+            &filter,
+            None
+        ));
+        assert!(!done_bucket_predicate(
+            &tasks[2],
+            true,
+            false,
+            "2026-05-06",
+            &filter,
+            None
+        ));
+        assert!(!done_bucket_predicate(
+            &tasks[3],
+            true,
+            false,
+            "2026-05-06",
+            &filter,
+            None
+        ));
+    }
+
+    #[test]
+    fn context_groups_match_expected_context_sets() {
+        let tasks = crate::todo::parse_file(
+            "paul @Paul\n\
+             personal @Personal\n\
+             tanishq @Tanishq\n\
+             employee @Benjamin\n\
+             mixed employee excluded @Benjamin @Paul\n\
+             no context\n",
+        );
+
+        assert!(context_group_matches(&tasks[0], ContextGroup::PaulPersonal));
+        assert!(context_group_matches(&tasks[1], ContextGroup::PaulPersonal));
+        assert!(!context_group_matches(
+            &tasks[2],
+            ContextGroup::PaulPersonal
+        ));
+
+        assert!(context_group_matches(&tasks[3], ContextGroup::Employees));
+        assert!(!context_group_matches(&tasks[4], ContextGroup::Employees));
+        assert!(!context_group_matches(&tasks[5], ContextGroup::Employees));
+
+        assert!(context_group_matches(&tasks[0], ContextGroup::CSuite));
+        assert!(context_group_matches(&tasks[2], ContextGroup::CSuite));
+        assert!(!context_group_matches(&tasks[3], ContextGroup::CSuite));
+
+        assert!(context_group_matches(&tasks[5], ContextGroup::NoContext));
+        assert!(!context_group_matches(&tasks[0], ContextGroup::NoContext));
     }
 }

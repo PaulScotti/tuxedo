@@ -1,6 +1,5 @@
 ---
 source: tests/snapshots.rs
-assertion_line: 226
 expression: buffer_to_text(&buf)
 ---
  FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  0 task DETAIL                           
@@ -8,20 +7,20 @@ expression: buffer_to_text(&buf)
  PROJECTS                                                          (no task)                        
    tag with +project                                                                                
                                                                                                     
- CONTEXTS                                                                                           
-   tag with @context                                                                                
-                                                                                                    
-                      ┌ tuxedo · welcome ────────────────────────────────────┐                      
-                      │                    ██          ██                    │                      
+ COMBOS                                                                                             
+   Paul+Personal     0                                                                              
+   Employees         0                                                                              
+   C-Suite           0┌ tuxedo · welcome ────────────────────────────────────┐                      
+   No Context        0│                    ██          ██                    │                      
                       │                    ████  ██  ████                    │                      
-                      │                    ██████████████                    │                      
-                      │                    ████  ██  ████                    │                      
+ CONTEXTS             │                    ██████████████                    │                      
+   tag with @context  │                    ████  ██  ████                    │                      
                       │                    ██          ██                    │                      
                       │                                                      │                      
                       │  no todo.txt in this folder yet                      │                      
                       │                                                      │                      
                       │   c   create ./todo.txt here                         │                      
-                      │   s   open the sample                                │                      
+                      │   s   open the sample                                │aded                  
                       │   q   quit                                           │                      
                       │                                                      │                      
                       │                                                      │                      

@@ -12,6 +12,7 @@ pub struct RowOpts<'a> {
     pub multi_mode: bool,
     pub multi_checked: bool,
     pub selected: bool,
+    pub calendar_active: bool,
     pub show_line_num: bool,
     pub match_term: Option<&'a str>,
     pub today: &'a str,
@@ -130,6 +131,10 @@ pub fn build_line<'a>(task: &'a Task, opts: RowOpts<'a>, theme: &Theme) -> Line<
         Style::default().bg(theme.cursor)
     } else if opts.selected {
         Style::default().bg(theme.selected)
+    } else if opts.calendar_active {
+        Style::default()
+            .bg(theme.selected)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default()
     };
@@ -368,6 +373,25 @@ mod tests {
     use crate::theme::MUTED;
     use crate::todo::parse_line;
 
+    fn row_opts<'a>(
+        match_term: Option<&'a str>,
+        hidden_keys: &'a [String],
+        calendar_active: bool,
+    ) -> RowOpts<'a> {
+        RowOpts {
+            idx_label: 0,
+            cursor: false,
+            multi_mode: false,
+            multi_checked: false,
+            selected: false,
+            calendar_active,
+            show_line_num: false,
+            match_term,
+            today: "2026-05-06",
+            hidden_keys,
+        }
+    }
+
     #[test]
     fn build_line_does_not_panic_on_unicode_with_match_term() {
         // Regression: the previous lowercase-find-then-byte-slice approach
@@ -375,17 +399,7 @@ mod tests {
         // 2 in the original), so the match offset derived from the
         // lowercased string lands off a char boundary in the source token.
         let task = parse_line("İa").unwrap();
-        let opts = RowOpts {
-            idx_label: 0,
-            cursor: false,
-            multi_mode: false,
-            multi_checked: false,
-            selected: false,
-            show_line_num: false,
-            match_term: Some("a"),
-            today: "2026-05-06",
-            hidden_keys: &[],
-        };
+        let opts = row_opts(Some("a"), &[], false);
         // Build must not panic; we don't assert on the rendered spans.
         let _ = build_line(&task, opts, &MUTED);
     }
@@ -396,17 +410,7 @@ mod tests {
         // The renderer should emit highlighted single-char spans for those
         // positions, with the unmatched chars rendered in the base style.
         let task = parse_line("Call dentist").unwrap();
-        let opts = RowOpts {
-            idx_label: 0,
-            cursor: false,
-            multi_mode: false,
-            multi_checked: false,
-            selected: false,
-            show_line_num: false,
-            match_term: Some("cade"),
-            today: "2026-05-06",
-            hidden_keys: &[],
-        };
+        let opts = row_opts(Some("cade"), &[], false);
         let line = build_line(&task, opts, &MUTED);
         let highlight_bg = MUTED.matched;
         let highlighted: String = line
@@ -424,17 +428,7 @@ mod tests {
     /// "no leading body space" invariant makes `trim_start` exact.
     fn body_text(raw: &str, hidden: &[String]) -> String {
         let task = parse_line(raw).unwrap();
-        let opts = RowOpts {
-            idx_label: 0,
-            cursor: false,
-            multi_mode: false,
-            multi_checked: false,
-            selected: false,
-            show_line_num: false,
-            match_term: None,
-            today: "2026-05-06",
-            hidden_keys: hidden,
-        };
+        let opts = row_opts(None, hidden, false);
         let line = build_line(&task, opts, &MUTED);
         line.spans
             .iter()
@@ -491,17 +485,7 @@ mod tests {
         // looks for. If this test fails, OSC 8 hyperlinks silently stop being
         // emitted — break it intentionally only when changing the marker.
         let task = parse_line("See https://example.com for details").unwrap();
-        let opts = RowOpts {
-            idx_label: 0,
-            cursor: false,
-            multi_mode: false,
-            multi_checked: false,
-            selected: false,
-            show_line_num: false,
-            match_term: None,
-            today: "2026-05-06",
-            hidden_keys: &[],
-        };
+        let opts = row_opts(None, &[], false);
         let line = build_line(&task, opts, &MUTED);
         let url_span = line
             .spans
@@ -522,17 +506,7 @@ mod tests {
         // `http:` would split into ("http", "//example.com") and render with
         // the dim key-value style instead of the accent + underline.
         let task = parse_line("note http://example.com").unwrap();
-        let opts = RowOpts {
-            idx_label: 0,
-            cursor: false,
-            multi_mode: false,
-            multi_checked: false,
-            selected: false,
-            show_line_num: false,
-            match_term: None,
-            today: "2026-05-06",
-            hidden_keys: &[],
-        };
+        let opts = row_opts(None, &[], false);
         let line = build_line(&task, opts, &MUTED);
         let url_span = line
             .spans
@@ -549,17 +523,7 @@ mod tests {
     #[test]
     fn length_token_is_recognized_metadata() {
         let task = parse_line("Write proposal l:1h").unwrap();
-        let opts = RowOpts {
-            idx_label: 0,
-            cursor: false,
-            multi_mode: false,
-            multi_checked: false,
-            selected: false,
-            show_line_num: false,
-            match_term: None,
-            today: "2026-05-06",
-            hidden_keys: &[],
-        };
+        let opts = row_opts(None, &[], false);
         let line = build_line(&task, opts, &MUTED);
         let span = line
             .spans
@@ -569,6 +533,15 @@ mod tests {
 
         assert_eq!(span.style.fg, Some(MUTED.accent));
         assert!(span.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn calendar_active_row_gets_highlight_background() {
+        let task = parse_line("Write proposal").unwrap();
+        let line = build_line(&task, row_opts(None, &[], true), &MUTED);
+
+        assert_eq!(line.style.bg, Some(MUTED.selected));
+        assert!(line.style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]

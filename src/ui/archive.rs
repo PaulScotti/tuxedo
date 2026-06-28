@@ -94,6 +94,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             multi_mode: false,
             multi_checked: false,
             selected: false,
+            calendar_active: false,
             show_line_num: app.prefs.layout.line_num,
             match_term: None,
             today: app.today(),

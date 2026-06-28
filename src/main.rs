@@ -105,6 +105,7 @@ fn main() -> Result<()> {
     if std::env::var_os("TUXEDO_NO_UPDATE_CHECK").is_none() {
         app_state.set_update_check(update::spawn_check());
     }
+    app_state.ensure_gcal_today_loaded();
 
     let terminal = ratatui::init();
     // Give the window/tab a consistent `tuxedo <path>` title across terminals
@@ -113,12 +114,15 @@ fn main() -> Result<()> {
     let title = ui::title::terminal_title(&path, home.as_deref(), ui::title::DEFAULT_BUDGET);
     let _ = crossterm::execute!(io::stdout(), crossterm::terminal::SetTitle(title));
     let mouse_capture = mouse_capture_enabled();
-    if mouse_capture {
-        let _ = crossterm::execute!(io::stdout(), EnableMouseCapture);
+    app_state.set_mouse_capture_enabled(mouse_capture);
+    if mouse_capture && apply_terminal_mouse_capture(true).is_err() {
+        app_state.set_mouse_capture_enabled(false);
+        app_state.flash("mouse capture unavailable");
     }
     let result = run(terminal, &mut app_state, &keybinds);
-    if mouse_capture {
-        let _ = crossterm::execute!(io::stdout(), DisableMouseCapture);
+    if app_state.mouse_capture_enabled() {
+        let _ = apply_terminal_mouse_capture(false);
+        app_state.set_mouse_capture_enabled(false);
     }
     ratatui::restore();
     // Clear the title on exit so the shell retitles on its next prompt rather
@@ -146,6 +150,15 @@ fn matches_bool_on(value: &str) -> bool {
         value.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
+}
+
+fn apply_terminal_mouse_capture(enabled: bool) -> io::Result<()> {
+    if enabled {
+        crossterm::execute!(io::stdout(), EnableMouseCapture)?;
+    } else {
+        crossterm::execute!(io::stdout(), DisableMouseCapture)?;
+    }
+    Ok(())
 }
 
 fn print_usage() {
@@ -176,6 +189,7 @@ fn print_usage() {
     println!("  listpri, lsp [PRIORITY]   list prioritized tasks");
     println!("  listproj, lsprj           list +projects");
     println!("  listcon, lsc              list @contexts");
+    println!("  site sync                 generate/push the static tasks website");
     println!("  update                    print instructions for upgrading tuxedo");
     println!();
     println!("Options:");
@@ -214,6 +228,15 @@ fn run(mut terminal: DefaultTerminal, app: &mut App, keybinds: &KeyBindings) -> 
         // runs off-thread so pressing `C` can paint a progress indicator
         // immediately instead of freezing until Google replies.
         if app.poll_gcal_sync() {
+            dirty = true;
+        }
+        if app.poll_gcal_today_refresh() {
+            dirty = true;
+        }
+        if app.poll_gcal_clock() {
+            dirty = true;
+        }
+        if app.poll_site_sync() {
             dirty = true;
         }
         if dirty {
@@ -464,6 +487,14 @@ fn apply_filter_hit(app: &mut App, hit: ui::filters::FilterHit) {
                 app.set_context_filter(None);
             } else {
                 app.set_context_filter(Some(name));
+            }
+            app.mode = Mode::Normal;
+        }
+        ui::filters::FilterHit::ContextGroup(group) => {
+            if app.filter().context_group == Some(group) {
+                app.set_context_group_filter(None);
+            } else {
+                app.set_context_group_filter(Some(group));
             }
             app.mode = Mode::Normal;
         }
@@ -1214,6 +1245,8 @@ fn resolve_normal_key(
         KeyCode::Char('H') => NormalCommand::Action(Action::ToggleShowDone),
         KeyCode::Char('F') => NormalCommand::Action(Action::ToggleShowFuture),
         KeyCode::Char('C') => NormalCommand::Action(Action::SyncCalendar),
+        KeyCode::Char('V') => NormalCommand::Action(Action::SyncTasksSite),
+        KeyCode::Char('\\') => NormalCommand::Action(Action::ToggleMouseCapture),
         KeyCode::Esc => NormalCommand::Action(Action::EscapeStack),
         _ => return None,
     })
@@ -1399,6 +1432,9 @@ fn apply_action(app: &mut App, action: Action) {
         }
         Action::ToggleRightPane => {
             app.prefs.toggle_right();
+            if app.prefs.layout.right {
+                app.ensure_gcal_today_loaded();
+            }
             app.save_prefs();
         }
         Action::CycleTheme => app.cycle_theme(),
@@ -1422,6 +1458,8 @@ fn apply_action(app: &mut App, action: Action) {
         Action::CopyLine => copy_current_task(app, false),
         Action::CopyBody => copy_current_task(app, true),
         Action::SyncCalendar => app.sync_gcal_now(),
+        Action::SyncTasksSite => app.sync_site_now(),
+        Action::ToggleMouseCapture => toggle_mouse_capture(app),
         Action::OpenShare => match app.ensure_share_started() {
             Ok(_) => {
                 app.mode = Mode::Share;
@@ -1466,6 +1504,21 @@ fn apply_action(app: &mut App, action: Action) {
                 app.open_calendar(CalendarTarget::Due);
             }
         }
+    }
+}
+
+fn toggle_mouse_capture(app: &mut App) {
+    let enabled = !app.mouse_capture_enabled();
+    match apply_terminal_mouse_capture(enabled) {
+        Ok(()) => {
+            app.set_mouse_capture_enabled(enabled);
+            app.flash(if enabled {
+                "mouse capture on"
+            } else {
+                "mouse capture off; drag select enabled"
+            });
+        }
+        Err(e) => app.flash(format!("mouse capture failed: {e}")),
     }
 }
 
@@ -1651,6 +1704,14 @@ mod tests {
         );
         assert_eq!(resolve(&mut app, key('S')), Some(cmd(Action::CycleSort)),);
         assert_eq!(resolve(&mut app, key('C')), Some(cmd(Action::SyncCalendar)),);
+        assert_eq!(
+            resolve(&mut app, key('V')),
+            Some(cmd(Action::SyncTasksSite)),
+        );
+        assert_eq!(
+            resolve(&mut app, key('\\')),
+            Some(cmd(Action::ToggleMouseCapture)),
+        );
     }
 
     #[test]

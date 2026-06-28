@@ -138,20 +138,66 @@ impl FromStr for Density {
 pub struct Filter {
     pub project: Option<String>,
     pub context: Option<String>,
+    pub context_group: Option<ContextGroup>,
     pub search: String,
 }
 
 impl Filter {
     /// True when at least one of project / context / search is non-empty.
     pub fn has_any(&self) -> bool {
-        self.project.is_some() || self.context.is_some() || !self.search.is_empty()
+        self.project.is_some()
+            || self.context.is_some()
+            || self.context_group.is_some()
+            || !self.search.is_empty()
     }
 
     /// Drop every filter component back to its empty state.
     pub fn clear(&mut self) {
         self.project = None;
         self.context = None;
+        self.context_group = None;
         self.search.clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextGroup {
+    PaulPersonal,
+    Employees,
+    CSuite,
+    NoContext,
+}
+
+impl ContextGroup {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::PaulPersonal,
+            Self::Employees,
+            Self::CSuite,
+            Self::NoContext,
+        ]
+    }
+
+    pub fn public_site() -> &'static [Self] {
+        &[Self::Employees, Self::CSuite, Self::NoContext]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PaulPersonal => "Paul+Personal",
+            Self::Employees => "Employees",
+            Self::CSuite => "C-Suite",
+            Self::NoContext => "No Context",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::PaulPersonal => "paul-personal",
+            Self::Employees => "employees",
+            Self::CSuite => "c-suite",
+            Self::NoContext => "no-context",
+        }
     }
 }
 

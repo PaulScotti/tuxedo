@@ -15,6 +15,8 @@ pub fn filter_label(filter: &Filter) -> Option<String> {
         Some(format!("+{p}"))
     } else if let Some(c) = &filter.context {
         Some(format!("@{c}"))
+    } else if let Some(g) = filter.context_group {
+        Some(g.label().to_string())
     } else if !filter.search.is_empty() {
         Some(format!("/{}", filter.search))
     } else {
