@@ -12,7 +12,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::app::{Density, Sort};
+use crate::app::{Density, Sort, WeekStart};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -37,13 +37,30 @@ pub struct Config {
     pub share_port: Option<u16>,
     /// User-defined saved searches, as `(name, query)` pairs in file
     /// order. Serialized one-per-line as `filter.<name> = <query>`.
-    /// The query is a `/`-search needle (subsequence match on the task
-    /// body); see `App::save_current_filter_as`.
+    /// The query is a `/` task-search string (case-insensitive contiguous
+    /// term match on the task body); see `App::save_current_filter_as`.
     pub filters: Vec<(String, String)>,
+    /// Root for relative `note:path` attachments and generated task notes.
+    /// Falls back to `NOTES_DIR`, then `~/notes` when unset.
+    pub notes_dir: Option<String>,
     /// Metadata keys whose `key:value` tokens are omitted from rendered
     /// task rows (list + archive). The line is stored on disk untouched;
     /// this only affects display. Serialized as `hide_keys = a, b, c`.
     pub hidden_keys: Vec<String>,
+    /// First weekday used by the TUI calendar and due-date buckets.
+    pub week_start: Option<WeekStart>,
+    /// Automatically assign a `+project` to new projectless tasks using the
+    /// OpenAI Responses API. The API key is read from `OPENAI_API_KEY`, never
+    /// from this file.
+    pub ai_project: Option<bool>,
+    /// OpenAI model used for project classification.
+    pub ai_project_model: Option<String>,
+    /// Whether the classifier may create a project name when no existing
+    /// project is a good semantic fit.
+    pub ai_project_allow_new: Option<bool>,
+    /// Optional user-authored guidance about organizations, initiatives, and
+    /// naming conventions. Sent as taxonomy guidance, never as task text.
+    pub ai_project_context: Option<String>,
 }
 
 impl Config {
@@ -70,7 +87,9 @@ impl Config {
         }
     }
 
-    /// Write a config file to an explicit path. Atomic via tmp-then-rename.
+    /// Write a config file to an explicit path. Writes through a symlink when
+    /// the path is one (preserving the link); otherwise atomic via
+    /// tmp-then-rename.
     ///
     /// The temp filename is unique per call (pid + monotonic counter) so
     /// concurrent saves — multiple TUI instances, or parallel tests
@@ -79,12 +98,15 @@ impl Config {
     /// tmp, instead of the second one hitting NotFound because the first
     /// already renamed away the shared tmp.
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        let body = serialize(self);
+        if path.is_symlink() {
+            return fs::write(path, body);
+        }
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let body = serialize(self);
         let stem = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -98,6 +120,13 @@ impl Config {
         fs::write(&tmp, body)?;
         fs::rename(&tmp, path)?;
         Ok(())
+    }
+
+    /// Load from an explicit path without silently replacing an unreadable
+    /// runtime config with defaults. Used by hot reload.
+    pub fn load_strict(path: &Path) -> Result<Self, String> {
+        let s = fs::read_to_string(path).map_err(|e| format!("cannot read config: {e}"))?;
+        Ok(parse(&s))
     }
 
     /// Resolve `${XDG_CONFIG_HOME:-$HOME/.config}/tuxedo/config.toml`.
@@ -136,6 +165,12 @@ fn parse(s: &str) -> Config {
             "show_status_bar" => c.show_status_bar = parse_bool(v),
             "show_done" => c.show_done = parse_bool(v),
             "show_future" => c.show_future = parse_bool(v),
+            "week_start" => c.week_start = v.parse().ok(),
+            "ai_project" => c.ai_project = parse_bool(v),
+            "ai_project_model" => c.ai_project_model = Some(v.to_string()),
+            "ai_project_allow_new" => c.ai_project_allow_new = parse_bool(v),
+            "ai_project_context" => c.ai_project_context = Some(v.to_string()),
+            "notes_dir" if !v.trim().is_empty() => c.notes_dir = Some(v.to_string()),
             // Reject anything that isn't a valid hex token so we don't
             // carry forward a corrupt value that the server would later
             // refuse to compare against.
@@ -205,6 +240,24 @@ fn serialize(c: &Config) -> String {
     if let Some(v) = c.show_future {
         let _ = writeln!(out, "show_future = {v}");
     }
+    if let Some(v) = c.week_start {
+        let _ = writeln!(out, "week_start = {v}");
+    }
+    if let Some(v) = c.ai_project {
+        let _ = writeln!(out, "ai_project = {v}");
+    }
+    if let Some(v) = &c.ai_project_model {
+        let _ = writeln!(out, "ai_project_model = {v}");
+    }
+    if let Some(v) = c.ai_project_allow_new {
+        let _ = writeln!(out, "ai_project_allow_new = {v}");
+    }
+    if let Some(v) = &c.ai_project_context {
+        let _ = writeln!(out, "ai_project_context = {v}");
+    }
+    if let Some(v) = &c.notes_dir {
+        let _ = writeln!(out, "notes_dir = {v}");
+    }
     if let Some(v) = &c.share_token {
         let _ = writeln!(out, "share_token = {v}");
     }
@@ -260,6 +313,12 @@ mod tests {
                 ("waiting".into(), "@waiting due=2026".into()),
             ],
             hidden_keys: vec!["uid".into(), "sync".into()],
+            week_start: Some(WeekStart::Monday),
+            ai_project: Some(true),
+            ai_project_model: Some("gpt-5.6-terra".into()),
+            ai_project_allow_new: Some(false),
+            ai_project_context: Some("Prefer concrete initiatives over Misc".into()),
+            notes_dir: Some("~/notes".into()),
         };
         let s = serialize(&c);
         let parsed = parse(&s);
@@ -413,11 +472,45 @@ mod tests {
             share_port: None,
             filters: vec![("errand".into(), "@errand".into())],
             hidden_keys: vec!["uid".into()],
+            week_start: Some(WeekStart::Sunday),
+            ai_project: Some(true),
+            ai_project_model: Some("gpt-5.6-terra".into()),
+            ai_project_allow_new: Some(true),
+            ai_project_context: Some("Paul leads Sophont and MedARC".into()),
+            notes_dir: Some("/tmp/notes".into()),
         };
         written.save_to(&path).expect("save should succeed");
         assert!(path.exists());
         let loaded = Config::load_from(&path);
         assert_eq!(loaded, written);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_preserves_symlinked_config() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tuxedo-config-symlink-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create symlink test directory");
+        let target = dir.join("real.toml");
+        let link = dir.join("config.toml");
+        fs::write(&target, "# old\n").expect("seed symlink target");
+        symlink(&target, &link).expect("create config symlink");
+
+        let config = Config {
+            week_start: Some(WeekStart::Monday),
+            ..Config::default()
+        };
+        config.save_to(&link).expect("save through config symlink");
+
+        assert!(link.is_symlink());
+        assert_eq!(Config::load_from(&target), config);
+        let _ = fs::remove_dir_all(dir);
     }
 }

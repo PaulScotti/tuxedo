@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::app::{
-    App, BuilderField, CalendarTarget, DraftOverlay, Mode, REC_UNIT_ORDER, TokenKind,
+    App, BuilderField, CalendarTarget, DraftOverlay, Mode, REC_UNIT_ORDER, TokenKind, WeekStart,
 };
 use crate::recurrence::RecUnit;
 use crate::theme::Theme;
@@ -92,18 +92,23 @@ pub(crate) fn classify_draft(s: &str) -> Vec<(std::ops::Range<usize>, SegmentKin
 
     // Walk the rest as alternating whitespace runs and word tokens.
     while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
+        if s[i..].chars().next().is_some_and(char::is_whitespace) {
             let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
+            while i < s.len() {
+                let ch = s[i..].chars().next().expect("i is in bounds");
+                if !ch.is_whitespace() {
+                    break;
+                }
+                i += ch.len_utf8();
             }
             out.push((start..i, SegmentKind::Plain));
             continue;
         }
         let start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
+        i = crate::todo::tokens(&s[start..]).first().map_or_else(
+            || start + s[start..].chars().next().map_or(1, char::len_utf8),
+            |token| start + token.range.end,
+        );
         let word = &s[start..i];
         out.push((start..i, classify_word(word)));
     }
@@ -775,20 +780,21 @@ fn hit_calendar(dlg: Rect, screen: Rect, app: &App, x: u16, y: u16) -> Option<Di
 
     let first_of_month =
         NaiveDate::from_ymd_opt(focused.year(), focused.month(), 1).unwrap_or(focused);
-    let lead = first_of_month.weekday().num_days_from_sunday() as i64;
-    let days_in_month = days_in_month(focused.year(), focused.month());
-    let week_rows = calendar_week_rows(focused);
+    let grid = calendar_cells(first_of_month, app.prefs.week_start);
+    let week_rows = grid.len() as u16;
 
     if (2..2 + week_rows).contains(&rel_y) && rel_x >= 2 {
         let col = (rel_x - 2) / 4;
         if col < 7 {
-            let week = i64::from(rel_y - 2);
-            let pos = 1 + week * 7 - lead + i64::from(col);
-            if pos >= 0 && pos < days_in_month as i64 {
-                let n = (pos + 1) as u32;
-                if let Some(date) = NaiveDate::from_ymd_opt(focused.year(), focused.month(), n) {
-                    return Some(DialogHit::CalendarDay(date));
-                }
+            let week = usize::from(rel_y - 2);
+            if let Some(n) = grid
+                .get(week)
+                .and_then(|row| row.get(usize::from(col)))
+                .copied()
+                .flatten()
+                && let Some(date) = NaiveDate::from_ymd_opt(focused.year(), focused.month(), n)
+            {
+                return Some(DialogHit::CalendarDay(date));
             }
         }
     }
@@ -797,25 +803,6 @@ fn hit_calendar(dlg: Rect, screen: Rect, app: &App, x: u16, y: u16) -> Option<Di
         return calendar_footer_hit(rel_x);
     }
     None
-}
-
-fn calendar_week_rows(focused: chrono::NaiveDate) -> u16 {
-    use chrono::Datelike;
-
-    let first_of_month =
-        chrono::NaiveDate::from_ymd_opt(focused.year(), focused.month(), 1).unwrap_or(focused);
-    let lead = first_of_month.weekday().num_days_from_sunday() as i64;
-    let days_in_month = days_in_month(focused.year(), focused.month()) as i64;
-    let mut rows = 0u16;
-    let mut day = 1i64;
-    for _ in 0..6 {
-        if day - lead >= days_in_month {
-            break;
-        }
-        rows += 1;
-        day += 7;
-    }
-    rows
 }
 
 fn calendar_footer_hit(rel_x: u16) -> Option<DialogHit> {
@@ -1094,10 +1081,6 @@ fn render_calendar(frame: &mut Frame, dlg: Rect, screen: Rect, app: &App) {
     let today = NaiveDate::parse_from_str(app.today(), "%Y-%m-%d").ok();
     let first_of_month =
         NaiveDate::from_ymd_opt(focused.year(), focused.month(), 1).unwrap_or(focused);
-    // Sunday-leading week: weekday().num_days_from_sunday() ∈ 0..7.
-    let lead = first_of_month.weekday().num_days_from_sunday() as i64;
-    let days_in_month = days_in_month(focused.year(), focused.month());
-
     let mut lines: Vec<Line> = Vec::new();
     // Header: « Month YYYY »
     let header = Line::from(vec![
@@ -1111,42 +1094,38 @@ fn render_calendar(frame: &mut Frame, dlg: Rect, screen: Rect, app: &App) {
     ])
     .style(Style::default().bg(theme.panel));
     lines.push(header);
-    // Weekday row.
+    // Each weekday label occupies the same four-cell column as a day number.
+    let dow_header = match app.prefs.week_start {
+        WeekStart::Sunday => "  S   M   T   W   T   F   S ",
+        WeekStart::Monday => "  M   T   W   T   F   S   S ",
+    };
     let dow = Line::from(vec![
         Span::raw("  "),
-        Span::styled(" S  M  T  W  T  F  S ", Style::default().fg(theme.dim)),
+        Span::styled(dow_header, Style::default().fg(theme.dim)),
     ])
     .style(Style::default().bg(theme.panel));
     lines.push(dow);
-    // Up to 6 week rows. Break before any all-blank row so February-style
-    // months don't leave a trailing empty week.
-    let mut day = 1i64;
-    for _week in 0..6 {
-        if day - lead >= days_in_month as i64 {
-            break;
-        }
+    for row in calendar_cells(first_of_month, app.prefs.week_start) {
         let mut spans: Vec<Span> = vec![Span::raw("  ")];
-        for col in 0..7 {
-            let pos = day - lead + col;
-            if pos < 0 || pos >= days_in_month as i64 {
-                spans.push(Span::styled("    ", Style::default().bg(theme.panel)));
-            } else {
-                let n = (pos + 1) as u32;
-                let cell = NaiveDate::from_ymd_opt(focused.year(), focused.month(), n);
-                let is_today = today == cell;
-                let is_focus = focused.day() == n;
-                let mut style = Style::default().fg(theme.fg).bg(theme.panel);
-                if is_today {
-                    style = style.fg(theme.today);
+        for cell in row {
+            match cell {
+                None => spans.push(Span::styled("    ", Style::default().bg(theme.panel))),
+                Some(n) => {
+                    let date = NaiveDate::from_ymd_opt(focused.year(), focused.month(), n);
+                    let is_today = today == date;
+                    let is_focus = focused.day() == n;
+                    let mut style = Style::default().fg(theme.fg).bg(theme.panel);
+                    if is_today {
+                        style = style.fg(theme.today);
+                    }
+                    if is_focus {
+                        style = style.bg(theme.cursor).add_modifier(Modifier::BOLD);
+                    }
+                    spans.push(Span::styled(format!(" {:>2} ", n), style));
                 }
-                if is_focus {
-                    style = style.bg(theme.cursor).add_modifier(Modifier::BOLD);
-                }
-                spans.push(Span::styled(format!(" {:>2} ", n), style));
             }
         }
         lines.push(Line::from(spans).style(Style::default().bg(theme.panel)));
-        day += 7;
     }
     // Spacer + focused-date label.
     lines.push(Line::raw("").style(Style::default().bg(theme.panel)));
@@ -1474,6 +1453,36 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     }
 }
 
+/// Build a calendar grid with column zero aligned to the configured week
+/// start. Explicit cells remove the coupled arithmetic that caused day 1 to
+/// render one weekday early.
+fn calendar_cells(
+    first_of_month: chrono::NaiveDate,
+    week_start: WeekStart,
+) -> Vec<[Option<u32>; 7]> {
+    use chrono::Datelike;
+
+    let lead = match week_start {
+        WeekStart::Sunday => first_of_month.weekday().num_days_from_sunday(),
+        WeekStart::Monday => first_of_month.weekday().num_days_from_monday(),
+    } as i64;
+    let days = days_in_month(first_of_month.year(), first_of_month.month()) as i64;
+    let mut weeks = Vec::new();
+    let mut start = -lead;
+    while start < days {
+        let mut row = [None; 7];
+        for (col, cell) in row.iter_mut().enumerate() {
+            let idx = start + col as i64;
+            if (0..days).contains(&idx) {
+                *cell = Some((idx + 1) as u32);
+            }
+        }
+        weeks.push(row);
+        start += 7;
+    }
+    weeks
+}
+
 fn month_name(m: u32) -> &'static str {
     match m {
         1 => "January",
@@ -1537,7 +1546,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
 
-    use crate::app::{App, Mode};
+    use crate::app::{App, Mode, WeekStart};
     use crate::config::Config;
 
     /// Pull just the rows immediately below the centered Insert dialog where
@@ -1578,6 +1587,20 @@ mod tests {
         app.mode = Mode::Insert;
         app.draft_set_insert(draft.to_string());
         app
+    }
+
+    #[test]
+    fn calendar_cells_place_every_day_under_the_correct_weekday() {
+        let first = chrono::NaiveDate::from_ymd_opt(2026, 5, 1).unwrap();
+        let sunday = super::calendar_cells(first, WeekStart::Sunday);
+        assert_eq!(sunday[0], [None, None, None, None, None, Some(1), Some(2)]);
+        let monday = super::calendar_cells(first, WeekStart::Monday);
+        assert_eq!(
+            monday[0],
+            [None, None, None, None, Some(1), Some(2), Some(3)]
+        );
+        let days: Vec<u32> = sunday.iter().flatten().flatten().copied().collect();
+        assert_eq!(days, (1..=31).collect::<Vec<_>>());
     }
 
     #[test]

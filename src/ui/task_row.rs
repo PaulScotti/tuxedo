@@ -1,7 +1,7 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::search::subseq_match_ci;
+use crate::search::task_match_ci;
 use crate::theme::Theme;
 use crate::todo::{Task, body_after_priority};
 
@@ -74,7 +74,7 @@ pub fn build_line<'a>(task: &'a Task, opts: RowOpts<'a>, theme: &Theme) -> Line<
     // calls above.
     let body = body_after_priority(&task.raw);
     let body_match_positions: Option<Vec<usize>> =
-        opts.match_term.and_then(|n| subseq_match_ci(body, n));
+        opts.match_term.and_then(|n| task_match_ci(body, n));
     let body_start = body.as_ptr() as usize;
     let mut rest = body;
     // Whether any visible body token has been emitted yet. Drives the
@@ -95,7 +95,9 @@ pub fn build_line<'a>(task: &'a Task, opts: RowOpts<'a>, theme: &Theme) -> Line<
         if rest.is_empty() {
             break;
         }
-        let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let tok_end = crate::todo::tokens(rest)
+            .first()
+            .map_or(rest.len(), |token| token.range.end);
         let token = &rest[..tok_end];
         if is_hidden_kv(token, opts.hidden_keys) {
             // Drop the separator we just emitted for this token...
@@ -238,12 +240,14 @@ fn is_hidden_kv(token: &str, hidden_keys: &[String]) -> bool {
     if hidden_keys.is_empty() {
         return false;
     }
-    match token.split_once(':') {
-        Some((k, v)) if !k.is_empty() && !v.is_empty() => {
-            hidden_keys.iter().any(|h| h.eq_ignore_ascii_case(k))
-        }
-        _ => false,
-    }
+    crate::todo::tokens(token)
+        .first()
+        .and_then(|token| token.key_value)
+        .is_some_and(|metadata| {
+            hidden_keys
+                .iter()
+                .any(|hidden| hidden.eq_ignore_ascii_case(metadata.key))
+        })
 }
 
 pub(crate) fn is_url_token(token: &str) -> bool {
@@ -405,12 +409,9 @@ mod tests {
     }
 
     #[test]
-    fn build_line_highlights_subsequence_chars() {
-        // "cade" is a subsequence of "Call dentist": C(0), a(1), D(5), e(6).
-        // The renderer should emit highlighted single-char spans for those
-        // positions, with the unmatched chars rendered in the base style.
-        let task = parse_line("Call dentist").unwrap();
-        let opts = row_opts(Some("cade"), &[], false);
+    fn build_line_highlights_contiguous_task_search_term() {
+        let task = parse_line("Email Wu about demo").unwrap();
+        let opts = row_opts(Some("wu"), &[], false);
         let line = build_line(&task, opts, &MUTED);
         let highlight_bg = MUTED.matched;
         let highlighted: String = line
@@ -419,7 +420,7 @@ mod tests {
             .filter(|s| s.style.bg == Some(highlight_bg))
             .map(|s| s.content.as_ref())
             .collect();
-        assert_eq!(highlighted, "Cade");
+        assert_eq!(highlighted, "Wu");
     }
 
     /// Render `raw` and return the body text (all span content joined,

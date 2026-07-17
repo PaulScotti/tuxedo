@@ -49,6 +49,10 @@ pub enum Action {
     ToggleShowFuture,
     CopyLine,
     CopyBody,
+    /// Open the current task's existing `note:` attachment.
+    OpenNote,
+    /// Create a safe note attachment when missing, then open it.
+    CreateOrOpenNote,
     EscapeStack,
     /// Open the phone-capture overlay (QR + URL). First invocation lazily
     /// binds the HTTP server; subsequent invocations just re-show the
@@ -62,6 +66,16 @@ pub enum Action {
     SyncTasksSite,
     /// Toggle terminal mouse capture. When off, native drag-to-select works.
     ToggleMouseCapture,
+    /// Cycle Sunday/Monday as the calendar and due-bucket week start.
+    CycleWeekStart,
+    /// Ask AI to coherently organize every live projectless task.
+    AiOrganizeProjects,
+    /// Ask Terra to review the whole private portfolio and stage missing
+    /// project briefs or timeline nodes for explicit approval.
+    AiRefreshPortfolio,
+    /// Open the editable Big Picture + timeline dashboard for the active
+    /// project filter.
+    OpenProjectDashboard,
 }
 
 impl Action {
@@ -109,12 +123,18 @@ impl Action {
             "toggle_show_future" => Some(Self::ToggleShowFuture),
             "copy_line" => Some(Self::CopyLine),
             "copy_body" => Some(Self::CopyBody),
+            "open_note" | "note" => Some(Self::OpenNote),
+            "create_or_open_note" | "create_note" => Some(Self::CreateOrOpenNote),
             "escape_stack" | "escape" => Some(Self::EscapeStack),
             "open_share" | "share" => Some(Self::OpenShare),
             "open_theme_picker" | "theme_picker" => Some(Self::OpenThemePicker),
             "sync_calendar" | "calendar_sync" | "gcal_sync" => Some(Self::SyncCalendar),
             "sync_tasks_site" | "tasks_site_sync" | "site_sync" => Some(Self::SyncTasksSite),
             "toggle_mouse_capture" | "mouse_capture" => Some(Self::ToggleMouseCapture),
+            "cycle_week_start" | "week_start" => Some(Self::CycleWeekStart),
+            "ai_organize_projects" | "organize_projects" => Some(Self::AiOrganizeProjects),
+            "ai_refresh_portfolio" | "refresh_portfolio" => Some(Self::AiRefreshPortfolio),
+            "open_project_dashboard" | "project_dashboard" => Some(Self::OpenProjectDashboard),
             _ => None,
         }
     }
@@ -169,6 +189,15 @@ mod tests {
     }
 
     #[test]
+    fn note_actions_are_rebindable() {
+        assert_eq!(Action::from_keybind_name("note"), Some(Action::OpenNote));
+        assert_eq!(
+            Action::from_keybind_name("create_note"),
+            Some(Action::CreateOrOpenNote)
+        );
+    }
+
+    #[test]
     fn sync_tasks_site_is_rebindable() {
         assert_eq!(
             Action::from_keybind_name("sync_tasks_site"),
@@ -177,6 +206,42 @@ mod tests {
         assert_eq!(
             Action::from_keybind_name("site_sync"),
             Some(Action::SyncTasksSite)
+        );
+    }
+
+    #[test]
+    fn cycle_week_start_is_rebindable() {
+        assert_eq!(
+            Action::from_keybind_name("cycle_week_start"),
+            Some(Action::CycleWeekStart)
+        );
+    }
+
+    #[test]
+    fn ai_organize_projects_is_rebindable() {
+        assert_eq!(
+            Action::from_keybind_name("ai_organize_projects"),
+            Some(Action::AiOrganizeProjects)
+        );
+    }
+
+    #[test]
+    fn ai_refresh_portfolio_is_rebindable() {
+        assert_eq!(
+            Action::from_keybind_name("ai_refresh_portfolio"),
+            Some(Action::AiRefreshPortfolio)
+        );
+        assert_eq!(
+            Action::from_keybind_name("refresh_portfolio"),
+            Some(Action::AiRefreshPortfolio)
+        );
+    }
+
+    #[test]
+    fn project_dashboard_is_rebindable() {
+        assert_eq!(
+            Action::from_keybind_name("project_dashboard"),
+            Some(Action::OpenProjectDashboard)
         );
     }
 }

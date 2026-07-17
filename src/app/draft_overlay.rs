@@ -548,20 +548,58 @@ impl App {
     pub fn calendar_cancel(&mut self) {
         self.draft.set_overlay(None);
     }
+
+    /// Track a complete ISO date typed after an auto-triggered `due:` / `t:`
+    /// token. Backspacing past the trigger closes the overlay.
+    pub fn calendar_sync_from_draft(&mut self) {
+        let (anchor, target) = {
+            let Some(DraftOverlay::Calendar(s)) = self.draft.overlay() else {
+                return;
+            };
+            let Some(anchor) = s.anchor else {
+                return;
+            };
+            (anchor, s.target)
+        };
+        let key = match target {
+            CalendarTarget::Due => "due",
+            CalendarTarget::Threshold => "t",
+        };
+        let key_with_colon = format!("{key}:");
+        let value_start = anchor + key_with_colon.len();
+        let parsed_date = {
+            let text = self.draft.text();
+            if text.get(anchor..value_start) != Some(key_with_colon.as_str()) {
+                self.draft.set_overlay(None);
+                return;
+            }
+            let value = text[value_start..]
+                .split(|c: char| c.is_ascii_whitespace())
+                .next()
+                .unwrap_or("");
+            NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()
+        };
+        if let Some(date) = parsed_date
+            && let Some(DraftOverlay::Calendar(s)) = self.draft.overlay_mut()
+        {
+            s.focused = date;
+        }
+    }
 }
 
-/// Remove the `KEY:` literal at `anchor` and its single leading space, if
-/// any. Used by accept/clear paths when the picker was auto-triggered so the
-/// user's typed prefix doesn't become a duplicate token after we write the
-/// canonical one. No-op if the buffer no longer matches `KEY:` at `anchor`
-/// (e.g. the user edited the line — defensive).
+/// Remove the `KEY:VALUE` token at `anchor` and its single leading space, if
+/// any, so accepting a directly typed date cannot leave a duplicate token.
 fn strip_trigger_literal(app: &mut App, key: &str, anchor: usize) {
     let key_with_colon = format!("{key}:");
     let text = app.draft.text();
-    let end = anchor + key_with_colon.len();
-    if text.get(anchor..end) != Some(key_with_colon.as_str()) {
+    let key_colon_end = anchor + key_with_colon.len();
+    if text.get(anchor..key_colon_end) != Some(key_with_colon.as_str()) {
         return;
     }
+    let end = text[key_colon_end..]
+        .find(|c: char| c.is_ascii_whitespace())
+        .map(|i| key_colon_end + i)
+        .unwrap_or(text.len());
     let strip_start = if anchor > 0
         && text
             .as_bytes()
@@ -1594,5 +1632,38 @@ mod tests {
         assert_eq!(task.due.as_deref(), Some("2026-05-07"));
         assert_eq!(task.created_date.as_deref(), Some("2026-05-06"));
         assert!(task.raw.contains("Schedule team offsite"));
+    }
+
+    #[test]
+    fn typing_iso_date_syncs_and_accepts_single_due_token() {
+        let mut app = build_app("");
+        app.draft_set("Buy milk ".into());
+        for c in "due:".chars() {
+            app.draft_insert_char(c);
+        }
+        app.maybe_open_kv_overlay();
+        for c in "2026-12-25".chars() {
+            app.draft_insert_char(c);
+            app.calendar_sync_from_draft();
+        }
+        assert_eq!(
+            app.calendar_state().unwrap().focused,
+            NaiveDate::from_ymd_opt(2026, 12, 25).unwrap()
+        );
+        app.calendar_accept();
+        assert_eq!(app.draft.text(), "Buy milk due:2026-12-25");
+        assert_eq!(app.draft.text().matches("due:").count(), 1);
+    }
+
+    #[test]
+    fn backspace_past_calendar_trigger_closes_overlay() {
+        let mut app = build_app("");
+        for c in "due:".chars() {
+            app.draft_insert_char(c);
+        }
+        app.maybe_open_kv_overlay();
+        app.draft_backspace();
+        app.calendar_sync_from_draft();
+        assert!(app.draft.overlay().is_none());
     }
 }

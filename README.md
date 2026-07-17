@@ -24,12 +24,12 @@ For a more in-depth walkthrough, please watch [this video](https://www.youtube.c
 - **Natural-language add.** Type prose into the add prompt — `Pay rent monthly on the first, show 3 days before due, project home` — and tuxedo rewrites it to canonical todo.txt for you to review and save. Local, offline, no AI service.
 - **Phone capture.** Press `s` for a QR pointing at a tiny PWA on your machine's LAN — type tasks from your phone and they appear in the list. Captures land in a sibling `inbox.txt` first, so any tool that can append a line (shell, iOS Shortcuts, cron) is also a capture source.
 - **Vim keys, no surprises.** `j` / `k` to move, `dd` to delete, `gg` / `G` to jump, `u` to undo (50 levels), chord prompts (`gg`, `dd`, `fp`, `fc`) with a 600 ms window.
-- **Command palette.** `:` or `Ctrl-P` opens a fuzzy palette over every action — type a few letters, hit Enter. Same matcher as `/` search, ranked so start-of-label hits beat word-boundary hits beat mid-word hits.
+- **Command palette.** `:` or `Ctrl-P` opens a fuzzy palette over every action — type a few letters, hit Enter. Task search with `/` uses case-insensitive contiguous terms, so short searches stay precise.
 - **Atomic, sync-friendly writes.** Every change goes through write-temp-then-rename. If another process — Dropbox, an editor, a script — modifies the file, tuxedo reloads on the next keypress (or within ~250 ms while idle) and flashes a notice.
 - **Sibling-file archive.** `A` moves completed tasks to `done.txt` next to your file, atomically.
 - **Filter, sort, multi-select.** Cycle by `+project` or `@context`, sort by due date / priority / file order, and bulk-complete or bulk-delete in visual mode.
 - **Saved searches.** Name the active `/`-search with `fs`, then recall it any time by cycling saved filters with `ff`. Stored as plain `filter.<name>` lines in the config — hand-editable like everything else.
-- **Five themes, three densities.** Cycle with `T` and `D`. Choices persist across runs.
+- **Five built-in themes, three densities.** Cycle with `T` and `D`; ready-made Catppuccin, Gruvbox, and TokyoNight themes live under `docs/themes/`. Choices persist across runs.
 - **No daemon, no database, no cloud.** One file in, one file out.
 
 ## Screens
@@ -239,6 +239,7 @@ tuxedo ls --json | jq .                              # machine-readable output
 | `listpri` | `lsp` | `[PRIORITY]` | List prioritized tasks (optionally a single priority). |
 | `listproj` | `lsprj` | | List all `+projects`. |
 | `listcon` | `lsc` | | List all `@contexts`. |
+| `projects-ai` | | `plan\|apply\|refresh [CONTEXT.json]` | Assign projectless tasks or stage supervised Terra portfolio suggestions. |
 | `gcal` | | `auth\|plan\|sync` | Authorize Google Calendar, preview numeric-priority due-task slots, or sync events. |
 | `site` | | `sync` | Generate and push the static GitHub Pages tasks view. |
 
@@ -338,7 +339,7 @@ copy_body            = "yb"
 undo                 = "u"
 # begin_prompt_project defaults to "+", which can't be written here (the
 # parser reads "+" as a modifier separator). Pick another key to move it, e.g.
-# begin_prompt_project = "P"
+# begin_prompt_project = "Alt-p"
 
 # Filtering, sort, view
 begin_search        = "/"
@@ -348,6 +349,8 @@ pick_context        = "fc"
 pick_saved_filter   = "ff"
 save_current_filter = "fs"
 cycle_sort          = "S"
+# ai_organize_projects has no default; invoke it from the command palette or
+# bind it here, e.g. ai_organize_projects = "Alt-a"
 toggle_visual       = "v"
 toggle_selected     = "space"
 go_list             = "l"
@@ -405,12 +408,15 @@ chords like `ZZ`, modifier forms like `Ctrl-n` / `Alt-x`, named keys like
 | `x` | toggle complete |
 | `dd` | delete task |
 | `1`–`9` | set numeric priority on current task |
-| `W` | set waiting priority; due sort places it in `WAITING` below `NO DUE DATE` |
+| `P` | set/toggle pending priority; due sort places it in `PENDING` above `WAITING` |
+| `W` | set/toggle waiting priority; due sort places it in `WAITING` below `PENDING` |
 | `p` | cycle priority A → B → C → · |
 | `c` | add or remove a context |
 | `+` | add a project |
 | `yy` | copy current line to clipboard |
 | `yb` | copy current body only (no priority, dates, projects, contexts, `key:value`) |
+| `o` | open the current task's linked `note:` file |
+| `O` | safely create and link a Markdown note if needed, then open it |
 | `u` | undo (50 levels) |
 
 ### Edit dialog
@@ -419,6 +425,12 @@ The edit dialog uses vim-style modal editing. Press `i` to edit the current task
 starting in **Insert mode** — start typing immediately. Press `e` to start in
 **Normal mode** so you can navigate before changing anything. The add prompt
 (`n`) also opens directly in Insert mode.
+
+All text inputs also support readline keys: `Ctrl-A/E/B/F` move, `Ctrl-H/D`
+delete a character, `Ctrl-W` deletes the prior word, `Ctrl-U/K` clears to the
+start/end, and `Alt-B/F/D` moves or deletes by word. When a calendar opens
+after typing `due:` or `t:`, you can type `YYYY-MM-DD` directly and press
+Enter instead of navigating the grid.
 
 The modal keys below apply in Normal mode:
 
@@ -443,7 +455,7 @@ The modal keys below apply in Normal mode:
 
 | Key | Action |
 | --- | --- |
-| `/` | search |
+| `/` | search tasks |
 | `fp` | filter by project (`j` / `k` cycles, `Esc` clears) |
 | `fc` | filter by context (`j` / `k` cycles, `Esc` clears) |
 | `ff` | pick a saved search (`j` / `k` cycles, `Enter` keeps, `Esc` reverts) |
@@ -459,6 +471,24 @@ The modal keys below apply in Normal mode:
 Completed tasks remain visible in the DONE section for ten days after their
 completion date; older completed tasks are hidden from the main list and belong
 in the archive view.
+
+### Project Big Picture and timeline
+
+Click a project in the left sidebar, or select it with `fp` and press `Enter`,
+to open its full dashboard. It shows the Big Picture goal, project dates,
+parallel lanes, milestones, and dotted dependency paths. All controls also
+have mouse targets.
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | select the next / previous timeline node |
+| `g` / `S` / `t` | edit the goal / project start / project target |
+| `n` | add a timeline node |
+| `e` / `Enter` | edit the selected node title |
+| `s` / `d` | edit the selected node start / end date |
+| `<` / `>` | make the node parallel / chain it after the prior node |
+| `a` / `x` | accept / dismiss an AI-suggested node |
+| `A` / `X` | accept / dismiss an AI-suggested project |
 
 ### Layout & theme
 
@@ -506,11 +536,12 @@ Standard [todo.txt](https://github.com/todotxt/todo.txt) lines:
 (A) 2026-04-28 Call dentist @phone +health due:2026-05-08
 ```
 
-- `(A)` / `(1)` / `(W)` — priority, `1` through `9` or `A` through `Z`; `W` marks waiting and sorts below no-due tasks in due sort
+- `(A)` / `(1)` / `(P)` / `(W)` — priority, `1` through `9` or `A` through `Z`; `P` marks pending and `W` marks waiting, sorting below no-due tasks as `PENDING` then `WAITING` in due sort
 - `2026-04-28` — creation date in ISO 8601
 - `+project` — project tag
 - `@context` — context tag
-- `key:value` — extension; `due:YYYY-MM-DD` is recognized for sort and
+- `key:value` — extension; values with spaces can use safe quoted form such as
+  `note:"projects/Clinical Plan.md"`. `due:YYYY-MM-DD` is recognized for sort and
   due-bucket grouping in the list view, and `l:15m` / `l:1h` records task
   length for calendar scheduling. Missing or malformed `l:` values default
   to 30 minutes. Keys you'd rather not see can be hidden from the rows via
@@ -566,12 +597,86 @@ Parsing is rule-based and runs locally — no network calls, no API key. If
 the buffer already contains a `due:`, `rec:`, or `t:` token, tuxedo assumes
 you've typed canonical form and saves it directly on the first Enter.
 
+## AI-supervised projects
+
+tuxedo can use GPT-5.6 Terra to maintain the `+project` taxonomy. Enable it in
+`~/.config/tuxedo/config.toml` and expose the API key to the tuxedo process:
+
+```toml
+ai_project = true
+ai_project_model = gpt-5.6-terra
+ai_project_allow_new = false
+# Optional: organizations, durable initiatives, and naming guidance.
+ai_project_context = Prefer concrete initiatives over generic catch-all projects
+```
+
+```sh
+export OPENAI_API_KEY=...
+```
+
+Once enabled:
+
+- New projectless tasks created in the TUI, by `tuxedo add`, or through phone
+  capture are classified automatically without blocking the TUI.
+- Existing accepted project names are preferred. Keep
+  `ai_project_allow_new = false` for supervised taxonomy changes: task capture
+  may assign accepted projects automatically, while new projects remain reviewable
+  proposals in the project dashboard.
+- Any explicit `+project` is authoritative. AI never replaces or adds to it,
+  including when a classification finishes after a manual edit.
+- Use `:` and choose **AI organize projectless tasks** to send the whole live
+  projectless backlog as one taxonomy problem. Related tasks therefore share
+  newly-created projects instead of receiving independently invented labels.
+  The resulting changes use one file write and one `u` undo snapshot.
+- Use **AI refresh project portfolio** from the same palette to have Terra
+  review live tasks, accepted plans, and the stored short integration
+  summaries. It runs in the background and stages only private suggestions.
+
+The CLI offers the same backlog workflow with separate preview and apply commands:
+
+```sh
+tuxedo projects-ai plan     # preview task → project assignments
+tuxedo projects-ai apply    # request a coherent plan, back up todo.txt, apply it
+tuxedo projects-ai refresh  # stage missing projects/subtasks in todo.projects.json
+```
+
+Task assignment sends only projectless task bodies, their `@context` tags, and
+accepted project names. Portfolio refresh sends the live task schedule and the
+short source syntheses described below. All requests set `store: false`; API
+keys are read only from `OPENAI_API_KEY` and are never written to tuxedo's
+config.
+
+`refresh` reasons over live tasks, the private `todo.projects.json` catalog,
+and its short evidence summaries. An optional context bundle can add current
+Notion, Drive, Gmail, or Calendar syntheses without embedding raw documents:
+
+```json
+{
+  "generated_at": "2026-07-17T12:00:00+09:00",
+  "sources": [{
+    "id": "calendar-next-month",
+    "provider": "google_calendar",
+    "account": "you@example.com",
+    "title": "Next-month constraints",
+    "summary": "Travel August 1–11; schedule deep work around it."
+  }]
+}
+```
+
+New projects and missing timeline nodes are saved as suggestions, never
+published or materialized as tasks automatically. Accept or dismiss them in
+the TUI project dashboard or the token-gated local web workspace. Accepted
+catalog-only projects immediately become valid targets for future task
+classification.
+
 ## Phone capture
 
 Press `s` to start a tiny capture server on your machine's LAN address and
 display a QR code for it. Scan it from your phone — any modern browser — to
 get a minimal PWA you can install to your home screen. Type a task, tap
-Add, and within a tick it shows up in your task list.
+Add, and within a tick it shows up in your task list. The same token-gated PWA
+has a Projects workspace for Big Picture and timeline editing on desktop or
+mobile.
 
 Captures never touch `todo.txt` directly. They land in a sibling
 `inbox.txt`, which tuxedo drains on every external-change poll: each line
@@ -620,6 +725,13 @@ theme, density, or sort, and toggling sidebars / line-numbers / today-done
 visibility all update the file. Unknown keys are ignored, so older binaries
 don't break on newer files.
 
+Edits to `config.toml` hot-reload while the TUI is running. Symlinked config
+files remain symlinks when tuxedo saves preferences.
+
+The calendar and `THIS WEEK` / `NEXT WEEK` due buckets default to Sunday-led
+weeks. Set `week_start = monday` to use Monday-led weeks, or invoke **cycle
+week start** from the command palette (`:`) to switch and persist it.
+
 Two additional keys, `share_token` and `share_port`, are written by the
 [phone capture](#phone-capture) server on first use. Treat `share_token`
 as a secret — anyone who has the value and LAN reach can append to your
@@ -627,10 +739,22 @@ inbox. Delete the key from `config.toml` to rotate it on the next `s`
 press.
 
 Saved searches (created with `fs`) are written one per line as
-`filter.<name> = <query>`, where `<query>` is the `/`-search needle. They
-round-trip as plain text, so you can add, rename, or delete them by editing
-`config.toml` directly; a repeated `filter.<name>` keeps the last value, and
-`<name>` may not contain `=`.
+`filter.<name> = <query>`, where `<query>` is the `/` task-search query. Search
+terms are case-insensitive contiguous matches. They round-trip as plain text,
+so you can add, rename, or delete them by editing `config.toml` directly; a
+repeated `filter.<name>` keeps the last value, and `<name>` may not contain `=`.
+
+### Task notes
+
+Relative `note:` paths resolve below `notes_dir`, then `$NOTES_DIR`, then
+`~/notes`. `O` creates a collision-safe Markdown file below
+`projects/tuxedo-tasks/`, links it to the task, and opens `$VISUAL` or
+`$EDITOR`; `o` opens only an existing link. Absolute paths, `..` traversal,
+symlink escapes, and overwrites are rejected.
+
+```toml
+notes_dir = ~/notes
+```
 
 ### Hiding `key:value` tags
 

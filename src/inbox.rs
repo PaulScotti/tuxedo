@@ -74,7 +74,7 @@ fn sibling(todo_path: &Path, name: &str) -> PathBuf {
 }
 
 /// Full save pipeline for one free-text line: natural-language rewrite,
-/// creation-date prepend, validation. Returns the parsed [`todo::Task`]
+/// creation-date insertion, validation. Returns the parsed [`todo::Task`]
 /// ready to push onto `App::tasks`. Used by the inbox drain and the
 /// `tuxedo serve` POST handler.
 pub fn canonicalize_line(text: &str, today: NaiveDate) -> Result<todo::Task, todo::ParseError> {
@@ -92,26 +92,34 @@ pub fn canonicalize_line(text: &str, today: NaiveDate) -> Result<todo::Task, tod
 }
 
 /// The post-NL half of [`canonicalize_line`]: skip the natural-language
-/// rewrite (the caller has already produced canonical form) and just
-/// prepend a creation date if missing, then validate. The add-prompt's
-/// second-Enter save path uses this directly — the draft buffer is
-/// already canonical after the first-Enter preview.
+/// rewrite (the caller has already produced canonical form), then give the
+/// line a creation date if it lacks one. The date is inserted after an
+/// optional priority token. Done and already-dated lines are unchanged.
 pub fn finalize_line(text: &str, today_str: &str) -> Result<todo::Task, todo::ParseError> {
     let text = text.trim();
-    if text.is_empty() {
-        return Err(todo::ParseError::Empty);
+    let initial = todo::parse_line(text)?;
+    let canonical =
+        if !initial.done && initial.priority.is_none() && nl::contains_waiting_word(text) {
+            format!("(W) {text}")
+        } else {
+            text.to_string()
+        };
+    let task = todo::parse_line(&canonical)?;
+
+    if task.done || task.created_date.is_some() {
+        return Ok(task);
     }
-    let is_done = text.starts_with("x ");
-    let has_priority = todo::starts_with_priority(text);
-    let has_created_date = todo::starts_with_iso_date(text);
-    let default_waiting = !is_done && !has_priority && nl::contains_waiting_word(text);
-    let final_text = match (default_waiting, has_created_date, is_done) {
-        (true, true, _) => format!("(W) {text}"),
-        (true, false, false) => format!("(W) {today_str} {text}"),
-        (false, false, false) if !has_priority => format!("{today_str} {text}"),
-        _ => text.to_string(),
-    };
-    todo::parse_line(&final_text)
+    if today_str.len() != 10 || NaiveDate::parse_from_str(today_str, "%Y-%m-%d").is_err() {
+        return Ok(task);
+    }
+
+    let stripped = todo::strip_priority(&canonical);
+    let body = stripped.trim_start();
+    if todo::starts_with_iso_date(body) {
+        return Ok(task);
+    }
+    let prefix = &canonical[..canonical.len() - stripped.len()];
+    todo::parse_line(&format!("{prefix}{today_str} {body}"))
 }
 
 #[cfg(test)]
@@ -205,10 +213,11 @@ mod tests {
     }
 
     #[test]
-    fn canonicalize_does_not_prepend_date_when_priority_leads() {
+    fn canonicalize_inserts_date_after_priority() {
         let task = canonicalize_line("(A) urgent thing", today()).unwrap();
         assert_eq!(task.priority, Some('A'));
-        assert!(task.created_date.is_none());
+        assert_eq!(task.created_date.as_deref(), Some("2026-05-13"));
+        assert_eq!(task.raw, "(A) 2026-05-13 urgent thing");
     }
 
     #[test]
@@ -232,7 +241,7 @@ mod tests {
     fn canonicalize_waiting_keeps_explicit_priority() {
         let task = canonicalize_line("(1) waiting for Alice", today()).unwrap();
         assert_eq!(task.priority, Some('1'));
-        assert_eq!(task.raw, "(1) waiting for Alice");
+        assert_eq!(task.raw, "(1) 2026-05-13 waiting for Alice");
     }
 
     #[test]
@@ -278,9 +287,36 @@ mod tests {
     }
 
     #[test]
-    fn finalize_skips_date_on_priority() {
+    fn finalize_inserts_date_after_priority() {
         let task = finalize_line("(B) cleanup", "2026-05-13").unwrap();
-        assert_eq!(task.raw, "(B) cleanup");
+        assert_eq!(task.raw, "(B) 2026-05-13 cleanup");
+        assert_eq!(task.created_date.as_deref(), Some("2026-05-13"));
+    }
+
+    #[test]
+    fn finalize_normalizes_extra_space_after_priority() {
+        let task = finalize_line("(A)  urgent", "2026-05-13").unwrap();
+        assert_eq!(task.raw, "(A) 2026-05-13 urgent");
+    }
+
+    #[test]
+    fn finalize_keeps_existing_date_after_priority() {
+        let task = finalize_line("(C) 2026-04-01 already dated", "2026-05-13").unwrap();
+        assert_eq!(task.raw, "(C) 2026-04-01 already dated");
+    }
+
+    #[test]
+    fn finalize_leaves_date_shaped_invalid_prefix_untouched() {
+        let task = finalize_line("(A) 1234-56-78 order parts", "2026-05-13").unwrap();
+        assert_eq!(task.raw, "(A) 1234-56-78 order parts");
+        assert!(task.created_date.is_none());
+    }
+
+    #[test]
+    fn finalize_skips_injection_when_today_invalid() {
+        let task = finalize_line("(A) task", "not-a-date").unwrap();
+        assert_eq!(task.raw, "(A) task");
+        assert!(task.created_date.is_none());
     }
 
     #[test]

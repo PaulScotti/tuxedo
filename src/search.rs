@@ -1,5 +1,4 @@
-//! Case-insensitive subsequence matching used by both the `/` filter and the
-//! per-character highlight in the task row renderer.
+//! Search helpers used by task filtering and the command palette.
 
 /// Returns byte offsets in `haystack` where each char of `needle` is matched
 /// in order, case-insensitively, with arbitrary gaps allowed. Returns `None`
@@ -28,6 +27,62 @@ pub fn subseq_match_ci(haystack: &str, needle: &str) -> Option<Vec<usize>> {
         }
     }
     (idx == needle_lower.len()).then_some(positions)
+}
+
+/// Returns byte offsets for a task-search match.
+///
+/// Task search is intentionally stricter than command-palette fuzzy matching:
+/// each whitespace-separated term must appear as a contiguous substring,
+/// case-insensitively. This keeps short searches like `wu` from matching
+/// arbitrary `w...u` gaps across a whole task, while still matching `Wu`.
+pub fn task_match_ci(haystack: &str, needle: &str) -> Option<Vec<usize>> {
+    let mut positions = Vec::new();
+    let mut matched_any_term = false;
+    for term in needle.split_whitespace() {
+        let term_positions = contiguous_match_ci(haystack, term)?;
+        positions.extend(term_positions);
+        matched_any_term = true;
+    }
+    matched_any_term.then(|| {
+        positions.sort_unstable();
+        positions.dedup();
+        positions
+    })
+}
+
+fn contiguous_match_ci(haystack: &str, needle: &str) -> Option<Vec<usize>> {
+    if needle.is_empty() {
+        return None;
+    }
+    let needle_lower: Vec<String> = needle
+        .chars()
+        .map(|c| c.to_lowercase().collect::<String>())
+        .collect();
+    let haystack_lower: Vec<(usize, String)> = haystack
+        .char_indices()
+        .map(|(byte, ch)| (byte, ch.to_lowercase().collect::<String>()))
+        .collect();
+    if needle_lower.len() > haystack_lower.len() {
+        return None;
+    }
+
+    'start: for start in 0..haystack_lower.len() {
+        for (offset, needle_ch) in needle_lower.iter().enumerate() {
+            let Some((_, haystack_ch)) = haystack_lower.get(start + offset) else {
+                continue 'start;
+            };
+            if haystack_ch != needle_ch {
+                continue 'start;
+            }
+        }
+        return Some(
+            haystack_lower[start..start + needle_lower.len()]
+                .iter()
+                .map(|(byte, _)| *byte)
+                .collect(),
+        );
+    }
+    None
 }
 
 #[cfg(test)]
@@ -83,5 +138,28 @@ mod tests {
             // Will panic on a non-boundary slice; assert we're safe.
             let _ = &haystack[p..];
         }
+    }
+
+    #[test]
+    fn task_match_is_case_insensitive_contiguous() {
+        assert_eq!(task_match_ci("email Wu about demo", "wu"), Some(vec![6, 7]));
+        assert_eq!(task_match_ci("email Wu about demo", "WU"), Some(vec![6, 7]));
+    }
+
+    #[test]
+    fn task_match_rejects_gapped_subsequence() {
+        assert_eq!(task_match_ci("work on follow up", "wu"), None);
+    }
+
+    #[test]
+    fn task_match_terms_are_case_insensitive_anded() {
+        assert_eq!(
+            task_match_ci("Email Eric Wu about demo", "wu email"),
+            Some(vec![0, 1, 2, 3, 4, 11, 12])
+        );
+        assert_eq!(
+            task_match_ci("Email Eric Wu about demo", "wu missing"),
+            None
+        );
     }
 }

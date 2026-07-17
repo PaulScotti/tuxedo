@@ -247,6 +247,7 @@ fn due_bucket_color(theme: &Theme, b: ListDueBucket) -> Color {
         ListDueBucket::NextWeek => theme.accent,
         ListDueBucket::Later => theme.accent,
         ListDueBucket::NoDue => theme.dim,
+        ListDueBucket::Pending => theme.dim,
         ListDueBucket::Waiting => theme.dim,
         ListDueBucket::Done => theme.done,
     }

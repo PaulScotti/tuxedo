@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
@@ -41,10 +42,45 @@ pub enum Mode {
     /// Theme picker dialog — j/k to preview themes, Enter to accept,
     /// Esc to revert.
     PickTheme,
+    /// Full-screen project Big Picture + dependency timeline. The underlying
+    /// task view/filter remain intact so closing returns to the same list.
+    ProjectDashboard,
+    /// One-line editor for a project goal, target date, or timeline node.
+    ProjectEdit,
     /// First-run welcome prompt, shown when `tuxedo` is launched with no
     /// target and no `./todo.txt` exists. `c` creates `./todo.txt`, `s`
     /// opens the bundled sample, `q`/`Esc` quits without creating anything.
     Welcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectEditTarget {
+    Goal,
+    Start,
+    Target,
+    NodeTitle(String),
+    NodeStart(String),
+    NodeEnd(String),
+    NewNode,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectDashboardState {
+    pub project: Option<String>,
+    pub cursor: usize,
+    pub scroll: Cell<u16>,
+    pub edit_target: Option<ProjectEditTarget>,
+}
+
+impl Default for ProjectDashboardState {
+    fn default() -> Self {
+        Self {
+            project: None,
+            cursor: 0,
+            scroll: Cell::new(0),
+            edit_target: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +105,40 @@ pub enum Sort {
     Priority,
     Due,
     File,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WeekStart {
+    #[default]
+    Sunday,
+    Monday,
+}
+
+impl WeekStart {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WeekStart::Sunday => "sunday",
+            WeekStart::Monday => "monday",
+        }
+    }
+}
+
+impl fmt::Display for WeekStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WeekStart {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "sunday" => Ok(WeekStart::Sunday),
+            "monday" => Ok(WeekStart::Monday),
+            _ => Err(()),
+        }
+    }
 }
 
 impl Sort {
@@ -201,9 +271,9 @@ impl ContextGroup {
     }
 }
 
-/// A user-named saved search. `query` is a `/`-search needle (case-insensitive
-/// subsequence match on the task body), recalled via the `ff` picker and
-/// persisted as a `filter.<name> = <query>` line in the config.
+/// A user-named saved search. `query` is a `/` task-search string
+/// (case-insensitive contiguous term match on the task body), recalled via the
+/// `ff` picker and persisted as a `filter.<name> = <query>` line in the config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedFilter {
     pub name: String,

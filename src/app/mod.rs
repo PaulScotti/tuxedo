@@ -8,10 +8,12 @@ use chrono::{Local, NaiveDateTime};
 use crate::config::Config;
 use crate::core::Store;
 use crate::core::outcome::{DrainReport, Reconcile};
+use crate::note;
 use crate::serve::{self, ShareInfo};
 use crate::theme::{self, Theme};
 use crate::todo::Task;
 
+mod ai_project;
 mod autocomplete;
 mod bulk;
 mod chord;
@@ -22,6 +24,7 @@ mod mutations;
 pub mod palette;
 mod picker;
 mod prefs;
+mod project;
 mod saved;
 mod selection;
 mod types;
@@ -44,10 +47,11 @@ pub use draft_overlay::{
 pub use flash::Flash;
 pub use palette::CommandPaletteState;
 pub use prefs::{Layout, Prefs};
+pub use project::ProjectFilterRow;
 pub use selection::Selection;
 pub use types::{
     AUTOCOMPLETE_CAP, AddOutcome, ContextGroup, Density, FLASH_TTL, Filter, LEADER_WINDOW, Mode,
-    SavedFilter, Sort, UNDO_LIMIT, View,
+    ProjectDashboardState, ProjectEditTarget, SavedFilter, Sort, UNDO_LIMIT, View, WeekStart,
 };
 pub use visibility::GroupKey;
 
@@ -113,6 +117,15 @@ pub struct App {
     /// This writes the generated pages, commits them, and pushes the website
     /// repo off-thread so the terminal stays responsive.
     site_sync: Option<Receiver<Result<crate::site::SiteSyncReport, String>>>,
+    /// AI classifications for newly-added projectless tasks. Each request is
+    /// independent so rapid capture/add flows can finish out of order.
+    ai_project_jobs: Vec<ai_project::PendingAiProject>,
+    /// One coherent backlog taxonomy request, started explicitly from the
+    /// command palette. Kept separate from per-task auto assignments.
+    ai_project_batch: Option<ai_project::PendingAiProjectBatch>,
+    /// One supervised portfolio-level Terra request. Its result can only
+    /// stage suggestions in the private project sidecar.
+    ai_portfolio_refresh: Option<ai_project::PendingAiPortfolioRefresh>,
     /// Whether terminal mouse capture is currently active. When false, the
     /// terminal owns drag selection so visible text can be copied normally.
     mouse_capture: bool,
@@ -129,6 +142,10 @@ pub struct App {
     /// meaningful while `Mode::PickSavedFilter`; re-seeded on each open.
     saved_pick_idx: usize,
     pub command_palette: CommandPaletteState,
+    /// Selection/edit state for the expanded project dashboard. The active
+    /// project name is copied here when the overlay opens so later filter
+    /// changes cannot retarget an in-progress edit.
+    pub(crate) project_dashboard: ProjectDashboardState,
     /// Vertical scroll offset (rows from the top of the line list) for each
     /// view, keyed by `View::idx()`. Updated at render time via `Cell` so the
     /// renderer can keep the cursor row visible without taking `&mut self`.
@@ -138,6 +155,10 @@ pub struct App {
     /// palette). Once bound, the entry stays for the rest of the
     /// session and the overlay just re-displays the saved QR.
     share: Option<ShareInfo>,
+    /// Root used to resolve all relative task-note attachments.
+    notes_dir: PathBuf,
+    /// Editor launch is deferred until the event loop can restore the TUI.
+    pending_editor_path: Option<PathBuf>,
     /// Theme index captured when the theme picker opened, so cancel
     /// can restore it.
     theme_pick_orig: usize,
@@ -164,6 +185,7 @@ impl App {
 
     fn from_store(store: Store, file_path: PathBuf, cfg: Config) -> Self {
         // Read saved filters before `cfg` is moved into `Prefs::from_config`.
+        let notes_dir = note::notes_dir_from_config(cfg.notes_dir.as_deref());
         let saved_filters = cfg
             .filters
             .iter()
@@ -198,13 +220,19 @@ impl App {
             gcal_today_refresh: None,
             gcal_clock_tick: calendar_clock_tick(),
             site_sync: None,
+            ai_project_jobs: Vec::new(),
+            ai_project_batch: None,
+            ai_portfolio_refresh: None,
             mouse_capture: false,
             saved_filters,
             saved_pick_restore: None,
             saved_pick_idx: 0,
             command_palette: CommandPaletteState::default(),
+            project_dashboard: ProjectDashboardState::default(),
             view_scroll: [Cell::new(0), Cell::new(0)],
             share: None,
+            notes_dir,
+            pending_editor_path: None,
             theme_pick_orig: 0,
         };
         app.recompute_visible();
@@ -220,6 +248,11 @@ impl App {
     pub fn open_file(&mut self, file_path: PathBuf, done_path: PathBuf, body: String) {
         let today = self.store.today().to_string();
         self.store = Store::new_with_done(file_path.clone(), done_path, body, today);
+        self.ai_project_jobs.clear();
+        self.ai_project_batch = None;
+        self.ai_portfolio_refresh = None;
+        self.project_dashboard = ProjectDashboardState::default();
+        self.pending_editor_path = None;
         self.file_path = file_path;
         self.cursor = 0;
         self.recompute_visible();
@@ -590,6 +623,35 @@ impl App {
         self.save_prefs();
     }
 
+    pub fn cycle_week_start(&mut self) {
+        let msg = self.prefs.cycle_week_start();
+        self.flash(msg);
+        self.recompute_visible();
+        self.save_prefs();
+    }
+
+    /// Apply a freshly loaded config without disturbing task state, active
+    /// filters, or local integrations that are already running.
+    pub fn reload_config(&mut self, new_cfg: Config) {
+        self.notes_dir = note::notes_dir_from_config(new_cfg.notes_dir.as_deref());
+        self.prefs = Prefs::from_config(new_cfg.clone());
+        if !self.prefs.ai_project.enabled {
+            self.ai_project_jobs.clear();
+            self.ai_project_batch = None;
+            self.ai_portfolio_refresh = None;
+        }
+        self.saved_filters = new_cfg
+            .filters
+            .iter()
+            .map(|(name, query)| SavedFilter {
+                name: name.clone(),
+                query: query.clone(),
+            })
+            .collect();
+        self.recompute_visible();
+        self.clamp_cursor();
+    }
+
     pub fn sync_gcal_now(&mut self) {
         if self.gcal_sync.is_some() {
             self.flash("gcal sync already running");
@@ -643,6 +705,18 @@ impl App {
     /// The cached "today" (ISO `YYYY-MM-DD`) the store resolves dates against.
     pub fn today(&self) -> &str {
         self.store.today()
+    }
+
+    pub fn notes_dir(&self) -> &PathBuf {
+        &self.notes_dir
+    }
+
+    pub fn queue_editor_path(&mut self, path: PathBuf) {
+        self.pending_editor_path = Some(path);
+    }
+
+    pub fn take_pending_editor_path(&mut self) -> Option<PathBuf> {
+        self.pending_editor_path.take()
     }
 
     /// True when at least one task is marked done. Used by the binary to
@@ -814,7 +888,18 @@ impl App {
     /// the wording the inline drain used to emit, and refresh the view when
     /// tasks were merged.
     pub(crate) fn apply_drain(&mut self, report: DrainReport) {
+        let mut ai_started = 0usize;
+        let mut ai_error = None;
         if report.merged > 0 {
+            let first = self.store.tasks().len().saturating_sub(report.merged);
+            for abs in first..self.store.tasks().len() {
+                match self.start_ai_project_for(abs) {
+                    Ok(true) => ai_started += 1,
+                    Ok(false) => {}
+                    Err(error) if ai_error.is_none() => ai_error = Some(error),
+                    Err(_) => {}
+                }
+            }
             self.recompute_visible();
             self.clamp_cursor();
         }
@@ -823,17 +908,34 @@ impl App {
         } else if report.merged > 0 {
             if report.skipped > 0 {
                 self.flash(format!(
-                    "merged {} from inbox ({} skipped)",
-                    report.merged, report.skipped
+                    "merged {} from inbox ({} skipped){}",
+                    report.merged,
+                    report.skipped,
+                    if ai_started > 0 {
+                        "; AI categorizing"
+                    } else {
+                        ""
+                    }
                 ));
             } else {
-                self.flash(format!("merged {} from inbox", report.merged));
+                self.flash(format!(
+                    "merged {} from inbox{}",
+                    report.merged,
+                    if ai_started > 0 {
+                        "; AI categorizing"
+                    } else {
+                        ""
+                    }
+                ));
             }
         } else if report.skipped > 0 {
             self.flash(format!(
                 "inbox: {} unparseable, nothing merged",
                 report.skipped
             ));
+        }
+        if let Some(error) = ai_error {
+            self.flash(error);
         }
     }
 
@@ -853,6 +955,7 @@ impl App {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use crate::app::test_support::build_app;

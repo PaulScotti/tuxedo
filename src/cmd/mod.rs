@@ -9,7 +9,8 @@ use anyhow::{Context, Result};
 use crate::app::Filter;
 use crate::core::filter as corefilter;
 use crate::core::{
-    AddOutcome, ArchiveOutcome, CompleteOutcome, DeleteOutcome, EditOutcome, PriorityOutcome, Store,
+    AddOutcome, ArchiveOutcome, CompleteOutcome, DeleteOutcome, EditOutcome, PriorityOutcome,
+    ProjectBatchOutcome, Store, TagOutcome,
 };
 use crate::todo::Task;
 
@@ -40,9 +41,36 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
 
 /// Every recognized subcommand and alias.
 const SUBCOMMANDS: &[&str] = &[
-    "add", "a", "append", "app", "prepend", "prep", "replace", "pri", "p", "depri", "dp", "done",
-    "do", "complete", "del", "rm", "archive", "list", "ls", "listall", "lsa", "listpri", "lsp",
-    "listproj", "lsprj", "listcon", "lsc", "gcal", "site",
+    "add",
+    "a",
+    "append",
+    "app",
+    "prepend",
+    "prep",
+    "replace",
+    "pri",
+    "p",
+    "depri",
+    "dp",
+    "done",
+    "do",
+    "complete",
+    "del",
+    "rm",
+    "archive",
+    "list",
+    "ls",
+    "listall",
+    "lsa",
+    "listpri",
+    "lsp",
+    "listproj",
+    "lsprj",
+    "listcon",
+    "lsc",
+    "gcal",
+    "site",
+    "projects-ai",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +165,7 @@ pub fn run(argv: &[String]) -> Result<Option<i32>> {
         "listcon" | "lsc" => cmd_listtags(&store, json, TagKind::Context),
         "gcal" => cmd_gcal(&store, pos, json),
         "site" => cmd_site(&store, pos, json),
+        "projects-ai" => cmd_projects_ai(&mut store, pos, json),
         other => {
             eprintln!("tuxedo: unknown command: {other}");
             2
@@ -377,6 +406,9 @@ fn cmd_add(store: &mut Store, pos: &[String], json: bool) -> i32 {
     }
     match store.add_line(&text) {
         AddOutcome::Added { abs } => {
+            if let Err(error) = auto_project_added_task(store, abs) {
+                eprintln!("tuxedo: {error}");
+            }
             let n = abs + 1;
             if json {
                 json_task("add", n, &store.tasks()[abs]);
@@ -389,6 +421,281 @@ fn cmd_add(store: &mut Store, pos: &[String], json: bool) -> i32 {
         AddOutcome::Empty => usage("add TEXT..."),
         AddOutcome::Aborted(_) => err("file changed on disk; nothing added"),
         AddOutcome::Error(e) => store_error(json, "add", e),
+    }
+}
+
+fn auto_project_added_task(store: &mut Store, abs: usize) -> Result<Option<String>, String> {
+    let settings = crate::ai_project::Settings::from_config(&crate::config::Config::load());
+    if !settings.enabled {
+        return Ok(None);
+    }
+    let Some(task) = store.tasks().get(abs) else {
+        return Ok(None);
+    };
+    if !task.projects.is_empty() {
+        return Ok(None);
+    }
+    let task_body = crate::ai_project::classification_text(task);
+    if task_body.trim().is_empty() {
+        return Ok(None);
+    }
+    let existing_projects =
+        crate::ai_project::project_names_for_file(store.tasks(), store.file_path());
+    let Some(project) = crate::ai_project::classify(&settings, &task_body, &existing_projects)?
+    else {
+        return Ok(None);
+    };
+    match store.add_project(abs, &project) {
+        TagOutcome::Added { .. } | TagOutcome::Unchanged => Ok(Some(project)),
+        TagOutcome::InvalidName => Err(format!("AI project invalid: +{project}")),
+        TagOutcome::Aborted(_) => Err("AI project skipped: file changed on disk".to_string()),
+        TagOutcome::Error(error) => Err(format!("AI project write failed: {error}")),
+        TagOutcome::Removed { .. } | TagOutcome::OutOfRange => Ok(None),
+    }
+}
+
+fn cmd_projects_ai(store: &mut Store, pos: &[String], json: bool) -> i32 {
+    let (operation, context_path) = match pos {
+        [operation] if operation == "plan" || operation == "apply" => (operation.as_str(), None),
+        [operation] if operation == "refresh" => (operation.as_str(), None),
+        [operation, path] if operation == "refresh" => (operation.as_str(), Some(path.as_str())),
+        _ => return usage("projects-ai <plan|apply|refresh> [CONTEXT.json]"),
+    };
+    let settings = crate::ai_project::Settings::from_config(&crate::config::Config::load());
+    if !settings.enabled {
+        return err("AI projects disabled; set ai_project = true in the tuxedo config");
+    }
+    if operation == "refresh" {
+        return refresh_ai_portfolio(store, &settings, context_path, json);
+    }
+    let tasks = store
+        .tasks()
+        .iter()
+        .enumerate()
+        .filter(|(_, task)| !task.done && task.projects.is_empty())
+        .filter_map(|(id, task)| {
+            let body = crate::ai_project::classification_text(task);
+            (!body.trim().is_empty()).then_some(crate::ai_project::TaskInput { id, body })
+        })
+        .collect::<Vec<_>>();
+    if tasks.is_empty() {
+        if json {
+            println!("{{\"command\":\"projects-ai\",\"assignments\":[]}}");
+        } else {
+            println!("All live tasks already have projects.");
+        }
+        return 0;
+    }
+    let existing_projects =
+        crate::ai_project::project_names_for_file(store.tasks(), store.file_path());
+    let plan = match crate::ai_project::plan_existing(&settings, &tasks, &existing_projects) {
+        Ok(plan) => plan,
+        Err(error) => return err(format!("AI project organizer failed: {error}")),
+    };
+    if operation == "plan" {
+        print_ai_project_plan(store, &plan, json);
+        return 0;
+    }
+    let assignments = plan
+        .iter()
+        .filter_map(|assignment| {
+            assignment
+                .project
+                .as_ref()
+                .map(|project| (assignment.id, project.clone()))
+        })
+        .collect::<Vec<_>>();
+    if assignments.is_empty() {
+        if json {
+            print_ai_project_plan(store, &plan, true);
+        } else {
+            println!("AI project plan made no changes.");
+        }
+        return 0;
+    }
+    let backup = match backup_before_ai_apply(store) {
+        Ok(path) => path,
+        Err(error) => return err(format!("creating AI project backup: {error}")),
+    };
+    match store.add_projects_bulk(&assignments) {
+        ProjectBatchOutcome::Applied { count } => {
+            if json {
+                print_ai_project_plan(store, &plan, true);
+                eprintln!("tuxedo: backup: {}", backup.display());
+            } else {
+                println!("Applied AI projects to {count} tasks.");
+                println!("Backup: {}", backup.display());
+            }
+            0
+        }
+        ProjectBatchOutcome::Nothing => {
+            if !json {
+                println!("AI project plan made no changes.");
+            }
+            0
+        }
+        ProjectBatchOutcome::Aborted(_) => err("file changed on disk; no AI projects applied"),
+        ProjectBatchOutcome::Error(error) => err(format!("applying AI projects: {error}")),
+    }
+}
+
+fn refresh_ai_portfolio(
+    store: &Store,
+    settings: &crate::ai_project::Settings,
+    context_path: Option<&str>,
+    json: bool,
+) -> i32 {
+    let bundle = match context_path {
+        Some(path) => {
+            let body = match std::fs::read_to_string(path) {
+                Ok(body) => body,
+                Err(error) => return err(format!("reading AI context bundle {path}: {error}")),
+            };
+            match serde_json::from_str::<crate::ai_project::ContextBundle>(&body) {
+                Ok(bundle) => bundle,
+                Err(error) => return err(format!("invalid AI context bundle {path}: {error}")),
+            }
+        }
+        None => crate::ai_project::ContextBundle::default(),
+    };
+    let todo_path = store.file_path();
+    let catalog_path = crate::project_plan::path_for(todo_path);
+    let catalog =
+        match crate::project_plan::ProjectCatalog::load_or_default(todo_path, store.tasks()) {
+            Ok(catalog) => catalog,
+            Err(error) => return err(error),
+        };
+    if !catalog_path.exists()
+        && let Err(error) = catalog.save(todo_path)
+    {
+        return err(format!("initializing project catalog: {error}"));
+    }
+    let proposal = match crate::ai_project::propose_portfolio(
+        settings,
+        &catalog,
+        store.tasks(),
+        store.today(),
+        &bundle.sources,
+    ) {
+        Ok(proposal) => proposal,
+        Err(error) => return err(format!("AI portfolio refresh failed: {error}")),
+    };
+
+    let mut preview = catalog.clone();
+    let preview_report =
+        match crate::ai_project::stage_portfolio(&mut preview, &proposal, &bundle.sources) {
+            Ok(report) => report,
+            Err(error) => return err(format!("invalid AI portfolio proposal: {error}")),
+        };
+    if !preview_report.changed() {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "command": "projects-ai refresh",
+                    "revision": catalog.revision,
+                    "report": portfolio_report_json(preview_report),
+                    "projects": proposal.projects,
+                })
+            );
+        } else {
+            println!("Terra found no new project or timeline suggestions.");
+        }
+        return 0;
+    }
+
+    let expected_revision = catalog.revision;
+    let mut committed_report = crate::ai_project::PortfolioStageReport::default();
+    let updated =
+        crate::project_plan::ProjectCatalog::update_file(todo_path, expected_revision, |current| {
+            committed_report =
+                crate::ai_project::stage_portfolio(current, &proposal, &bundle.sources)
+                    .map_err(crate::project_plan::ProjectPlanError::Validation)?;
+            Ok(())
+        });
+    let catalog = match updated {
+        Ok(catalog) => catalog,
+        Err(error) => return err(format!("staging AI portfolio suggestions: {error}")),
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "command": "projects-ai refresh",
+                "revision": catalog.revision,
+                "report": portfolio_report_json(committed_report),
+                "projects": proposal.projects,
+            })
+        );
+    } else {
+        println!(
+            "Staged {} project and {} timeline suggestions for review.",
+            committed_report.suggested_projects, committed_report.suggested_nodes
+        );
+        if committed_report.skipped_duplicates > 0 {
+            println!(
+                "Skipped {} existing or dismissed suggestions.",
+                committed_report.skipped_duplicates
+            );
+        }
+        println!("Catalog: {}", catalog_path.display());
+    }
+    0
+}
+
+fn portfolio_report_json(report: crate::ai_project::PortfolioStageReport) -> serde_json::Value {
+    serde_json::json!({
+        "suggested_projects": report.suggested_projects,
+        "suggested_nodes": report.suggested_nodes,
+        "added_lanes": report.added_lanes,
+        "added_evidence": report.added_evidence,
+        "updated_briefs": report.updated_briefs,
+        "skipped_duplicates": report.skipped_duplicates,
+    })
+}
+
+fn backup_before_ai_apply(store: &Store) -> std::io::Result<std::path::PathBuf> {
+    let source = store.file_path();
+    let filename = source
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "todo.txt".to_string());
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let backup = source.with_file_name(format!("{filename}.ai-backup-{stamp}"));
+    std::fs::copy(source, &backup)?;
+    Ok(backup)
+}
+
+fn print_ai_project_plan(store: &Store, plan: &[crate::ai_project::Assignment], json_output: bool) {
+    if json_output {
+        let assignments = plan
+            .iter()
+            .map(|assignment| {
+                serde_json::json!({
+                    "task": assignment.id + 1,
+                    "project": assignment.project,
+                    "raw": store.tasks().get(assignment.id).map(|task| &task.raw),
+                })
+            })
+            .collect::<Vec<_>>();
+        println!(
+            "{}",
+            serde_json::json!({"command": "projects-ai", "assignments": assignments})
+        );
+        return;
+    }
+    for assignment in plan {
+        let project = assignment
+            .project
+            .as_deref()
+            .map(|project| format!("+{project}"))
+            .unwrap_or_else(|| "(unassigned)".to_string());
+        let body = store
+            .tasks()
+            .get(assignment.id)
+            .map(|task| crate::todo::body_only(&task.raw))
+            .unwrap_or_default();
+        println!("{}  {:<22} {}", assignment.id + 1, project, body);
     }
 }
 

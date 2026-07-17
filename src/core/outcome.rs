@@ -123,6 +123,16 @@ pub enum TagOutcome {
     Error(StoreError),
 }
 
+/// Atomic project application for an AI-generated backlog plan. All accepted
+/// tags share one undo snapshot and one file write.
+#[derive(Debug)]
+pub enum ProjectBatchOutcome {
+    Applied { count: usize },
+    Nothing,
+    Aborted(Reconcile),
+    Error(StoreError),
+}
+
 #[derive(Debug)]
 pub enum BulkCompleteOutcome {
     Done { completed: usize, spawned: usize },

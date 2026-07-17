@@ -1,6 +1,6 @@
 [package]
 name = "tuxedo"
-version = "2026.6.3"
+version = "2026.7.1"
 edition = "2024"
 
 [dependencies]
@@ -9,6 +9,7 @@ chrono = "0.4.44"
 chrono-tz = "0.10"
 crossterm = "0.29.0"
 getrandom = "0.2"
+notify = "8"
 qrcode = { version = "0.14", default-features = false }
 ratatui = "0.30.0"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }

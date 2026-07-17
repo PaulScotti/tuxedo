@@ -5,32 +5,32 @@ expression: buffer_to_text(&buf)
  FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  18 tas DETAIL                           
      ┌ tuxedo · help ─────────────────────────────────────────────────────────────────────────┐     
  PROJ│  NAVIGATION                                  VIEW                                      │     
-   +w│    j / ↓             next task                 /                 fuzzy search          │     
+   +w│    j / ↓             next task                 /                 search tasks          │     
    +h│    k / ↑             previous task             fp / fc           filter project/context│     
-   +f│    gg                first task                ff / fs           saved filter pick/save│     
-   +h│    G                 last task                 S                 cycle sort            │     
-   +l│    Ctrl-d / Ctrl-u   page down / up            v / space         visual / select row   │     
-   +p│                                                l / a             list / archive view   │     
-   +t│  EDITING                                       A                 archive completed     │     
-     │    n                 new task                  H / F             done section / future │rd   
- COMB│    e / i             edit normal / insert      [ / ]             toggle filter / detail│     
-   Pa│    r                 reschedule task           T                 theme picker          │     
-   Em│    x / dd            complete / delete         D / L             density / line nums   │     
-   C-│    1-9 / W           priority / waiting                                                │     
-   No│    p                 cycle priority A→B→C→·  SYSTEM                                    │     
-     │    c / +             context / project         : / Ctrl-P        command palette       │     
- CONT│    yy / yb           copy line / body          s                 share capture QR      │     
-   @e│    u                 undo                      C                 sync Google Calendar  │     
-   @h│                                                V                 sync tasks website    │     
-   @l│                                                \                 toggle mouse capture  │     
-   @p│                                                ? / , / q         help / settings / quit│     
+   +f│    gg                first task                Enter             open project dashboard│     
+   +h│    G                 last task                 ff / fs           saved filter pick/save│     
+   +l│    Ctrl-d / Ctrl-u   page down / up            S                 cycle sort            │     
+   +p│                                                v / space         visual / select row   │     
+   +t│  EDITING                                       l / a             list / archive view   │     
+     │    n                 new task                  A                 archive completed     │rd   
+ COMB│    e / i             edit normal / insert      H / F             done section / future │     
+   Pa│    r                 reschedule task           [ / ]             toggle filter / detail│     
+   Em│    x / dd            complete / delete         T                 theme picker          │     
+   C-│    1-9 / P / W       set priority / P / W      D / L             density / line nums   │     
+   No│    p                 cycle A→B→C→·                                                     │     
+     │    c / +             context / project       SYSTEM                                    │     
+ CONT│    o / O             open / create note        : / Ctrl-P        command palette       │     
+   @e│    yy / yb           copy line / body          s                 share capture QR      │     
+   @h│    u                 undo                      C                 sync Google Calendar  │     
+   @l│                                                V                 sync tasks website    │     
+   @p│                                                \                 toggle mouse capture  │     
+     │                                                ? / , / q         help / settings / quit│     
      │────────────────────────────────────────────────────────────────────────────────────────│     
      │  FORMAT                                                                                │     
      │    (1)-(9)           numeric priority          due:YYYY-MM-DD    due date              │     
      │    (A)-(Z)           letter priority           t:YYYY-MM-DD      show-after threshold  │     
-     │    (W)               waiting bucket            l:30m / l:1h      task length           │     
-     │    YYYY-MM-DD        creation / done date      rec:+1d           strict recurrence     │     
-     │    +project          project tag(s)            x DATE BODY       completed task prefix │     
+     │    (P) / (W)         pending / waiting buckets    l:30m / l:1h      task length        │     
+     │    YYYY-MM-DD        creation / done date      note:path         quoted paths supported│     
      └────────────────────────────────────────────────────────────────────────────────────────┘     
                                                                                                     
- HELP   ? close help                                         18 open · 2026-05-06 · tuxedo 2026.6.3
+ HELP   ? close help                                         18 open · 2026-05-06 · tuxedo 2026.7.1

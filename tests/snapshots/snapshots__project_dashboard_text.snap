@@ -1,0 +1,36 @@
+---
+source: tests/snapshots.rs
+expression: buffer_to_text(&buf)
+---
+┌ +scalingneuro · Project ─────────────────────────────────────────────────────────────────────────┐
+│ BIG PICTURE                      │┌ TIMELINE ───────────────────────────────────────────────────┐│
+│                                  ││ [+ subtask]  [accept] [dismiss]                             ││
+│ Make large, quality-checked      ││                                                             ││
+│ neuroimaging datasets easy to    ││ 07-17→07-22 ┊  ◉ Lock the canonical raw archive policy      ││
+│ contribute and use for           ││       ┊                                                     ││
+│ brain-model scaling research.    ││ 07-23→08-08 └··○ Ship the contributor ingest path           ││
+│                                  ││       ┊                                                     ││
+│ start   2026-07-17               ││ 07-23→08-15 ├··◇ Confirm the first three repository partners││
+│ target  2026-09-30               ││                                                             ││
+│                                  ││                                                             ││
+│ sources 2                        ││                                                             ││
+│ revision 4                       ││                                                             ││
+│                                  ││                                                             ││
+│ click goal/dates to edit         ││                                                             ││
+│                                  ││                                                             ││
+│                                  ││                                                             ││
+│                                  ││                                                             ││
+│                                  ││                                                             ││
+│                                  ││                                                             ││
+│                                  ││                                                             ││
+│                                  ││                                                             ││
+│                                  ││                                                             ││
+│                                  ││                                                             ││
+│                                  ││                                                             ││
+│                                  ││                                                             ││
+│                                  ││                                                             ││
+│                                  ││                                                             ││
+│                                  ││                                                             ││
+│                                  │└─────────────────────────────────────────────────────────────┘│
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+ PROJECT   j/k · e/s/d · a/x node · A/X project · </> deps    3 open · 2026-07-17 · tuxedo 2026.7.1

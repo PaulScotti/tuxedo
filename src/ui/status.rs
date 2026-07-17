@@ -29,6 +29,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         Mode::CommandPalette => "COMMAND".into(),
         Mode::Share => "SHARE".into(),
         Mode::PickTheme => "PICK THEME".into(),
+        Mode::ProjectDashboard => "PROJECT".into(),
+        Mode::ProjectEdit => "PROJECT EDIT".into(),
         Mode::Welcome => "WELCOME".into(),
     };
     if matches!(app.view, View::Archive) {
@@ -56,6 +58,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         Mode::PromptSaveFilter => "type a filter name · Enter save · Esc cancel",
         Mode::CommandPalette => "type to filter · Enter run · Esc cancel",
         Mode::Share => "scan the QR · any key dismisses",
+        Mode::ProjectDashboard => "j/k · e/s/d · a/x node · A/X project · </> deps",
+        Mode::ProjectEdit => "Enter save · Esc cancel",
         Mode::Welcome => "c create ./todo.txt · s open sample · q quit",
         _ => "j/k · n new · r reschedule · x done · / search · ? help · u undo · q quit",
     };

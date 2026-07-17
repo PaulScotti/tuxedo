@@ -276,6 +276,7 @@ pub fn synced_today(today: &str) -> Result<Vec<SyncedTaskEvent>> {
     Ok(events)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_plan(
     client: &Client,
     cfg: &GcalConfig,
@@ -906,6 +907,7 @@ impl FreeBusyPeriod {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

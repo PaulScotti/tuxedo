@@ -1,6 +1,7 @@
 use std::io;
 
-use super::types::{Density, Sort};
+use super::types::{Density, Sort, WeekStart};
+use crate::ai_project::Settings as AiProjectSettings;
 use crate::config::Config;
 use crate::theme::{self, Theme};
 
@@ -37,10 +38,13 @@ pub struct Prefs {
     /// Metadata keys whose `key:value` tokens are hidden from task rows.
     /// Config-only (no in-app toggle); see `Config::hidden_keys`.
     pub hidden_keys: Vec<String>,
+    pub week_start: WeekStart,
+    pub ai_project: AiProjectSettings,
 }
 
 impl Prefs {
     pub fn from_config(cfg: Config) -> Self {
+        let ai_project = AiProjectSettings::from_config(&cfg);
         let theme_idx = cfg
             .theme
             .as_deref()
@@ -59,6 +63,8 @@ impl Prefs {
             show_done: cfg.show_done.unwrap_or(true),
             show_future: cfg.show_future.unwrap_or(false),
             hidden_keys: cfg.hidden_keys,
+            week_start: cfg.week_start.unwrap_or_default(),
+            ai_project,
         }
     }
 
@@ -105,6 +111,14 @@ impl Prefs {
         format!("sort: {}", self.sort)
     }
 
+    pub fn cycle_week_start(&mut self) -> String {
+        self.week_start = match self.week_start {
+            WeekStart::Sunday => WeekStart::Monday,
+            WeekStart::Monday => WeekStart::Sunday,
+        };
+        format!("week start: {}", self.week_start)
+    }
+
     pub fn toggle_left(&mut self) {
         self.layout.left = !self.layout.left;
     }
@@ -145,6 +159,7 @@ impl Prefs {
         cfg.show_done = Some(self.show_done);
         cfg.show_future = Some(self.show_future);
         cfg.hidden_keys = self.hidden_keys.clone();
+        cfg.week_start = Some(self.week_start);
         cfg.save()
     }
 }
@@ -160,5 +175,9 @@ mod tests {
         assert!(prefs.layout.left);
         assert!(!prefs.layout.right);
         assert!(prefs.show_done);
+        assert_eq!(prefs.week_start, WeekStart::Sunday);
+        assert!(!prefs.ai_project.enabled);
+        assert_eq!(prefs.ai_project.model, crate::ai_project::DEFAULT_MODEL);
+        assert!(!prefs.ai_project.allow_new);
     }
 }

@@ -13,10 +13,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
+use chrono::{Duration, NaiveDate};
 use ratatui::style::Color;
 
 use crate::app::{ContextGroup, Filter, Sort};
 use crate::core::filter::{self, ListDueBucket};
+use crate::project_plan::{
+    ProjectCatalog, ProposalState, PublicProjectCatalog, PublicProjectNode, PublicProjectPlan,
+};
 use crate::theme::{self, Theme};
 use crate::todo::{self, Task};
 
@@ -63,6 +67,14 @@ struct ContextPage {
 enum PageScope {
     Context(String),
     ContextGroup(ContextGroup),
+    Project(String),
+}
+
+#[derive(Debug, Clone)]
+struct ProjectPage {
+    plan: PublicProjectPlan,
+    slug: String,
+    count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +85,14 @@ struct VisibleRow {
 
 pub fn sync(tasks: &[Task], today: &str, source_path: &Path) -> Result<SiteSyncReport> {
     let repo = site_repo_path();
-    let generated = generate_site(tasks, today, source_path);
+    let catalog = ProjectCatalog::load_or_default(source_path, tasks).with_context(|| {
+        format!(
+            "loading {}",
+            crate::project_plan::path_for(source_path).display()
+        )
+    })?;
+    let generated =
+        generate_site_with_projects(tasks, today, source_path, &catalog.public_projection());
     let branch = git_branch(&repo)?;
     let mut report = SiteSyncReport {
         repo: repo.clone(),
@@ -192,12 +211,23 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
     ))
 }
 
+#[cfg(test)]
 fn generate_site(tasks: &[Task], today: &str, source_path: &Path) -> GeneratedSite {
+    generate_site_with_projects(tasks, today, source_path, &PublicProjectCatalog::default())
+}
+
+fn generate_site_with_projects(
+    tasks: &[Task],
+    today: &str,
+    source_path: &Path,
+    public: &PublicProjectCatalog,
+) -> GeneratedSite {
     let pages = context_pages(tasks, today);
+    let projects = project_pages(tasks, today, public);
     let all = visible_rows(tasks, today, None);
     let style = stylesheet(&theme::MUTED);
     let script = site_script();
-    let version = site_version(tasks, source_path, &style, script);
+    let version = site_version(tasks, source_path, &style, script, &projects);
     let generated_at = format!("v {}", &version[..12]);
     let root_style_href = format!("style.css?v={version}");
     let child_style_href = format!("../style.css?v={version}");
@@ -221,6 +251,11 @@ fn generate_site(tasks: &[Task], today: &str, source_path: &Path) -> GeneratedSi
             style_href: &root_style_href,
             home_href: &root_home_href,
             contexts: &pages,
+            context_prefix: "",
+            projects: &projects,
+            project_prefix: "projects/",
+            active_project: None,
+            project: None,
             tasks,
             rows: &all,
             today,
@@ -242,6 +277,42 @@ fn generate_site(tasks: &[Task], today: &str, source_path: &Path) -> GeneratedSi
                 style_href: &child_style_href,
                 home_href: &child_home_href,
                 contexts: &pages,
+                context_prefix: "../",
+                projects: &projects,
+                project_prefix: "../projects/",
+                active_project: None,
+                project: None,
+                tasks,
+                rows: &rows,
+                today,
+                source_path,
+                generated_at: &generated_at,
+                script,
+            }),
+        });
+    }
+    for project in &projects {
+        let rows = visible_rows(
+            tasks,
+            today,
+            Some(&PageScope::Project(project.plan.name.clone())),
+        );
+        let heading = format!("+{}", project.plan.name);
+        let title = format!("{} Project", project.plan.name);
+        files.push(GeneratedFile {
+            rel_path: PathBuf::from(format!("{TASKS_DIR}/projects/{}/index.html", project.slug)),
+            body: render_page(PageProps {
+                title: &title,
+                heading: &heading,
+                active_slug: None,
+                style_href: &format!("../../style.css?v={version}"),
+                home_href: &format!("../..?v={version}"),
+                contexts: &pages,
+                context_prefix: "../../",
+                projects: &projects,
+                project_prefix: "../",
+                active_project: Some(&project.plan.id),
+                project: Some(&project.plan),
                 tasks,
                 rows: &rows,
                 today,
@@ -261,6 +332,28 @@ fn generate_site(tasks: &[Task], today: &str, source_path: &Path) -> GeneratedSi
         sync_id: version,
         files,
     }
+}
+
+fn project_pages(tasks: &[Task], today: &str, public: &PublicProjectCatalog) -> Vec<ProjectPage> {
+    let mut used = HashSet::new();
+    public
+        .projects
+        .iter()
+        .map(|plan| {
+            let base = slugify(if plan.id.is_empty() {
+                &plan.name
+            } else {
+                &plan.id
+            });
+            let slug = unique_slug(&base, &mut used);
+            let scope = PageScope::Project(plan.name.clone());
+            ProjectPage {
+                plan: plan.clone(),
+                slug,
+                count: visible_rows(tasks, today, Some(&scope)).len(),
+            }
+        })
+        .collect()
 }
 
 fn context_pages(tasks: &[Task], today: &str) -> Vec<ContextPage> {
@@ -315,6 +408,7 @@ fn visible_rows(tasks: &[Task], today: &str, scope: Option<&PageScope>) -> Vec<V
     match scope {
         Some(PageScope::Context(name)) => filter.context = Some(name.clone()),
         Some(PageScope::ContextGroup(group)) => filter.context_group = Some(*group),
+        Some(PageScope::Project(name)) => filter.project = Some(name.clone()),
         None => {}
     }
     let mut idxs: Vec<usize> = (0..tasks.len())
@@ -352,7 +446,13 @@ fn visible_rows(tasks: &[Task], today: &str, scope: Option<&PageScope>) -> Vec<V
     rows
 }
 
-fn site_version(tasks: &[Task], source_path: &Path, style: &str, script: &str) -> String {
+fn site_version(
+    tasks: &[Task],
+    source_path: &Path,
+    style: &str,
+    script: &str,
+    projects: &[ProjectPage],
+) -> String {
     let mut hash = StableHash::new();
     hash.write_str("tuxedo-site-v4");
     hash.write_str(&display_path(source_path));
@@ -360,6 +460,37 @@ fn site_version(tasks: &[Task], source_path: &Path, style: &str, script: &str) -
     hash.write_str(script);
     for task in tasks.iter().filter(|task| !task_is_private(task)) {
         hash.write_str(&task.raw);
+    }
+    // Hash only fields that the public renderer consumes. Evidence records,
+    // source IDs, task UIDs, and private/unpublished plans never affect the
+    // public tree or its sync identity.
+    for page in projects {
+        let project = &page.plan;
+        hash.write_str(&project.id);
+        hash.write_str(&project.name);
+        hash.write_str(&project.goal);
+        hash.write_str(project.start.as_deref().unwrap_or(""));
+        hash.write_str(project.target.as_deref().unwrap_or(""));
+        hash.write_str(&format!("{:?}", project.status));
+        for lane in &project.lanes {
+            hash.write_str(&lane.id);
+            hash.write_str(&lane.name);
+        }
+        for node in project
+            .nodes
+            .iter()
+            .filter(|node| node.proposal_state == ProposalState::Accepted)
+        {
+            hash.write_str(&node.id);
+            hash.write_str(&node.title);
+            hash.write_str(node.lane_id.as_deref().unwrap_or(""));
+            hash.write_str(node.start.as_deref().unwrap_or(""));
+            hash.write_str(node.end.as_deref().unwrap_or(""));
+            hash.write_str(&format!("{:?}", node.status));
+            for dependency in &node.depends_on {
+                hash.write_str(dependency);
+            }
+        }
     }
     hash.finish()
 }
@@ -402,6 +533,7 @@ fn page_heading(page: &ContextPage) -> String {
     match &page.scope {
         PageScope::Context(_) => format!("@{}", page.name),
         PageScope::ContextGroup(_) => page.name.clone(),
+        PageScope::Project(_) => format!("+{}", page.name),
     }
 }
 
@@ -412,6 +544,11 @@ struct PageProps<'a> {
     style_href: &'a str,
     home_href: &'a str,
     contexts: &'a [ContextPage],
+    context_prefix: &'a str,
+    projects: &'a [ProjectPage],
+    project_prefix: &'a str,
+    active_project: Option<&'a str>,
+    project: Option<&'a PublicProjectPlan>,
     tasks: &'a [Task],
     rows: &'a [VisibleRow],
     today: &'a str,
@@ -456,7 +593,22 @@ fn render_page(props: PageProps<'_>) -> String {
         home = escape_attr(props.home_href),
         count = props.rows.len()
     );
-    render_context_nav(&mut out, props.contexts, props.active_slug, props.home_href);
+    render_project_nav(
+        &mut out,
+        props.projects,
+        props.active_project,
+        props.project_prefix,
+    );
+    render_context_nav(
+        &mut out,
+        props.contexts,
+        props.active_slug,
+        props.home_href,
+        props.context_prefix,
+    );
+    if let Some(project) = props.project {
+        render_project_overview(&mut out, project, props.today);
+    }
     render_task_list(&mut out, props.tasks, props.rows, props.today, theme);
     let _ = write!(out, "  <script>\n{}\n  </script>\n", props.script);
     out.push_str("</main>\n</body>\n</html>\n");
@@ -468,6 +620,7 @@ fn render_context_nav(
     contexts: &[ContextPage],
     active_slug: Option<&str>,
     home_href: &str,
+    context_prefix: &str,
 ) {
     out.push_str("  <nav class=\"contexts\" aria-label=\"Task filters\">\n");
     let all_class = if active_slug.is_none() {
@@ -486,14 +639,11 @@ fn render_context_nav(
         } else {
             "context"
         };
-        let href = if active_slug.is_some() {
-            format!("../{}/", context.slug)
-        } else {
-            format!("{}/", context.slug)
-        };
+        let href = format!("{context_prefix}{}/", context.slug);
         let label = match &context.scope {
             PageScope::Context(_) => format!("@{}", context.name),
             PageScope::ContextGroup(_) => context.name.clone(),
+            PageScope::Project(_) => format!("+{}", context.name),
         };
         let _ = writeln!(
             out,
@@ -504,6 +654,213 @@ fn render_context_nav(
         );
     }
     out.push_str("  </nav>\n");
+}
+
+fn render_project_nav(
+    out: &mut String,
+    projects: &[ProjectPage],
+    active_project: Option<&str>,
+    project_prefix: &str,
+) {
+    if projects.is_empty() {
+        return;
+    }
+    out.push_str("  <nav class=\"projects\" aria-label=\"Projects\">\n");
+    out.push_str("    <span class=\"nav-label\">PROJECTS</span>\n");
+    for project in projects {
+        let class = if active_project == Some(project.plan.id.as_str()) {
+            "project-link active"
+        } else {
+            "project-link"
+        };
+        let _ = writeln!(
+            out,
+            "    <a class=\"{class}\" href=\"{}{}\"><span>+{}</span><b>{}</b></a>",
+            escape_attr(project_prefix),
+            escape_attr(&format!("{}/", project.slug)),
+            escape_html(&project.plan.name),
+            project.count,
+        );
+    }
+    out.push_str("  </nav>\n");
+}
+
+fn render_project_overview(out: &mut String, project: &PublicProjectPlan, today: &str) {
+    let status = format!("{:?}", project.status).to_ascii_uppercase();
+    let goal = if project.goal.trim().is_empty() {
+        "Goal not yet written."
+    } else {
+        project.goal.trim()
+    };
+    let start = project.start.as_deref().unwrap_or("not set");
+    let target = project.target.as_deref().unwrap_or("not set");
+    let _ = writeln!(
+        out,
+        r#"  <section class="project-overview" aria-labelledby="big-picture-heading">
+    <div class="project-state"><span>{}</span><span>PUBLIC PLAN</span></div>
+    <p class="project-eyebrow" id="big-picture-heading">BIG PICTURE</p>
+    <p class="project-goal">{}</p>
+    <div class="project-horizon"><span>START <b>{}</b></span><span>TARGET <b>{}</b></span></div>"#,
+        escape_html(&status),
+        escape_html(goal),
+        escape_html(start),
+        escape_html(target),
+    );
+    render_public_timeline(out, project, today);
+    out.push_str("  </section>\n");
+}
+
+fn render_public_timeline(out: &mut String, project: &PublicProjectPlan, today: &str) {
+    let nodes = project
+        .nodes
+        .iter()
+        .filter(|node| node.proposal_state == ProposalState::Accepted)
+        .collect::<Vec<_>>();
+    let (start, end) = public_timeline_bounds(project, &nodes, today);
+    let total_days = (end - start).num_days().max(1) as f64;
+    let mut lanes = project
+        .lanes
+        .iter()
+        .map(|lane| (lane.id.as_str(), lane.name.as_str()))
+        .collect::<Vec<_>>();
+    if lanes.is_empty()
+        || nodes.iter().any(|node| {
+            node.lane_id
+                .as_deref()
+                .is_none_or(|id| !lanes.iter().any(|lane| lane.0 == id))
+        })
+    {
+        lanes.push(("__plan", "Plan"));
+    }
+    let height = 44 + lanes.len().max(1) * 74;
+    let _ = writeln!(
+        out,
+        "    <div class=\"public-timeline-heading\"><div><span>PROJECTED PATH</span><h2>Timeline</h2></div><p><i></i>dotted lines show dependencies</p></div>"
+    );
+    let _ = writeln!(
+        out,
+        "    <div class=\"public-timeline-scroll\" tabindex=\"0\" aria-label=\"Scrollable project timeline\"><div class=\"public-timeline\" data-start=\"{}\" data-end=\"{}\" style=\"height:{height}px\">",
+        start.format("%Y-%m-%d"),
+        end.format("%Y-%m-%d"),
+    );
+    out.push_str("      <div class=\"public-timeline-axis\">\n");
+    let tick_every = if total_days > 140.0 {
+        28
+    } else if total_days > 70.0 {
+        14
+    } else {
+        7
+    };
+    let mut tick = start;
+    while tick <= end {
+        let left = (tick - start).num_days() as f64 / total_days;
+        let _ = writeln!(
+            out,
+            "        <span style=\"--tick-left:{left:.5}\">{}</span>",
+            tick.format("%b %-d")
+        );
+        tick += Duration::days(tick_every);
+    }
+    out.push_str(
+        "      </div>\n      <svg class=\"public-timeline-edges\" aria-hidden=\"true\"></svg>\n",
+    );
+    for (lane_index, (lane_id, lane_name)) in lanes.iter().enumerate() {
+        let top = 44 + lane_index * 74;
+        let _ = writeln!(
+            out,
+            "      <div class=\"public-timeline-lane\" style=\"top:{top}px\"><span>{}</span></div>",
+            escape_html(lane_name)
+        );
+        for node in nodes.iter().filter(|node| {
+            node.lane_id
+                .as_deref()
+                .map(|id| id == *lane_id)
+                .unwrap_or(*lane_id == "__plan")
+                || (*lane_id == "__plan"
+                    && node
+                        .lane_id
+                        .as_deref()
+                        .is_some_and(|id| !lanes.iter().any(|lane| lane.0 == id)))
+        }) {
+            render_public_node(out, node, start, total_days, top);
+        }
+    }
+    if nodes.is_empty() {
+        out.push_str("      <p class=\"public-timeline-empty\">No approved sub-tasks yet.</p>\n");
+    }
+    out.push_str("    </div></div>\n");
+}
+
+fn render_public_node(
+    out: &mut String,
+    node: &PublicProjectNode,
+    timeline_start: NaiveDate,
+    total_days: f64,
+    lane_top: usize,
+) {
+    let start = parse_site_date(node.start.as_deref()).unwrap_or(timeline_start);
+    let end = parse_site_date(node.end.as_deref()).unwrap_or(start);
+    let left = (start - timeline_start).num_days().max(0) as f64 / total_days;
+    let span = ((end - start).num_days() + 1).max(1) as f64 / total_days;
+    let date = node
+        .start
+        .as_deref()
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "date not set".to_string());
+    let dependencies = node
+        .depends_on
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let status = format!("{:?}", node.status).to_ascii_lowercase();
+    let top = lane_top + 18;
+    let _ = writeln!(
+        out,
+        "      <article class=\"public-timeline-node\" data-node-id=\"{}\" data-depends=\"{}\" data-status=\"{}\" style=\"--node-left:{left:.5};--node-span:{span:.5};top:{top}px\"><strong>{}</strong><small>{}</small></article>",
+        escape_attr(&node.id),
+        escape_attr(&dependencies),
+        escape_attr(&status),
+        escape_html(&node.title),
+        escape_html(&date),
+    );
+}
+
+fn public_timeline_bounds(
+    project: &PublicProjectPlan,
+    nodes: &[&PublicProjectNode],
+    today: &str,
+) -> (NaiveDate, NaiveDate) {
+    let fallback = parse_site_date(Some(today)).unwrap_or(NaiveDate::MIN);
+    let mut dates = Vec::new();
+    for value in [project.start.as_deref(), project.target.as_deref()] {
+        if let Some(date) = parse_site_date(value) {
+            dates.push(date);
+        }
+    }
+    for node in nodes {
+        for value in [node.start.as_deref(), node.end.as_deref()] {
+            if let Some(date) = parse_site_date(value) {
+                dates.push(date);
+            }
+        }
+    }
+    let mut start = dates.iter().copied().min().unwrap_or(fallback);
+    let mut end = dates
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or_else(|| fallback + Duration::days(35));
+    start -= Duration::days(7);
+    end += Duration::days(10);
+    if end - start < Duration::days(35) {
+        end = start + Duration::days(35);
+    }
+    (start, end)
+}
+
+fn parse_site_date(value: Option<&str>) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(value?, "%Y-%m-%d").ok()
 }
 
 fn render_task_list(
@@ -597,10 +954,21 @@ fn render_task_row(
 
 fn render_body(out: &mut String, task: &Task, today: &str) {
     let body = todo::body_after_priority(&task.raw);
-    for (i, token) in body.split_whitespace().enumerate() {
-        if i > 0 {
+    let mut first = true;
+    for parsed in todo::tokens(body) {
+        let token = parsed.raw;
+        // Stable IDs are an internal join key for local integrations and the
+        // project sidecar; they add no value to the public task page.
+        if parsed
+            .key_value
+            .is_some_and(|metadata| metadata.key.eq_ignore_ascii_case("uid"))
+        {
+            continue;
+        }
+        if !first {
             out.push(' ');
         }
+        first = false;
         let class = token_class(token, task, today);
         if class.is_empty() {
             out.push_str(&escape_html(token));
@@ -662,6 +1030,7 @@ fn bucket_id(bucket: ListDueBucket) -> &'static str {
         ListDueBucket::NextWeek => "next-week",
         ListDueBucket::Later => "later",
         ListDueBucket::NoDue => "no-due",
+        ListDueBucket::Pending => "pending",
         ListDueBucket::Waiting => "waiting",
         ListDueBucket::Done => "done",
     }
@@ -672,13 +1041,14 @@ fn due_bucket_color(theme: &Theme, bucket: ListDueBucket) -> Color {
         ListDueBucket::Overdue => theme.overdue,
         ListDueBucket::Today => theme.today,
         ListDueBucket::ThisWeek | ListDueBucket::NextWeek | ListDueBucket::Later => theme.accent,
-        ListDueBucket::NoDue | ListDueBucket::Waiting => theme.dim,
+        ListDueBucket::NoDue | ListDueBucket::Pending | ListDueBucket::Waiting => theme.dim,
         ListDueBucket::Done => theme.done,
     }
 }
 
 fn priority_label(priority: char) -> String {
     match priority {
+        'P' => "Pending".to_string(),
         'W' => "Waiting".to_string(),
         '1'..='9' => format!("Priority {priority}"),
         c => format!("Priority {c}"),
@@ -761,6 +1131,7 @@ fn site_script() -> &'static str {
         { id: "next-week", label: "NEXT WEEK", color: "var(--accent)" },
         { id: "later", label: "LATER", color: "var(--accent)" },
         { id: "no-due", label: "NO DUE DATE", color: "var(--dim)" },
+        { id: "pending", label: "PENDING", color: "var(--dim)" },
         { id: "waiting", label: "WAITING", color: "var(--dim)" },
         { id: "done", label: "DONE", color: "var(--done)" }
     ];
@@ -828,8 +1199,11 @@ fn site_script() -> &'static str {
         if (/^[1-9]$/.test(value || "")) {
             return value.charCodeAt(0) - "1".charCodeAt(0);
         }
-        if (value === "W") {
+        if (value === "P") {
             return 1001;
+        }
+        if (value === "W") {
+            return 1002;
         }
         if (/^[A-Z]$/.test(value || "")) {
             return 10 + value.charCodeAt(0) - "A".charCodeAt(0);
@@ -844,6 +1218,9 @@ fn site_script() -> &'static str {
         }
         if (row.dataset.done === "1") {
             return doneIsRecent(row, today) && due === today ? "today" : "";
+        }
+        if (row.dataset.priority === "P") {
+            return "pending";
         }
         if (row.dataset.priority === "W") {
             return "waiting";
@@ -995,12 +1372,52 @@ fn site_script() -> &'static str {
         }, Math.min(delay, 2147483647));
     }
 
+    function drawProjectTimelines() {
+        var timelines = document.querySelectorAll(".public-timeline");
+        for (var i = 0; i < timelines.length; i += 1) {
+            var timeline = timelines[i];
+            var svg = timeline.querySelector(".public-timeline-edges");
+            if (!svg) {
+                continue;
+            }
+            while (svg.firstChild) {
+                svg.removeChild(svg.firstChild);
+            }
+            svg.setAttribute("viewBox", "0 0 " + timeline.offsetWidth + " " + timeline.offsetHeight);
+            var nodes = timeline.querySelectorAll(".public-timeline-node");
+            var byId = {};
+            for (var n = 0; n < nodes.length; n += 1) {
+                byId[nodes[n].dataset.nodeId] = nodes[n];
+            }
+            for (var t = 0; t < nodes.length; t += 1) {
+                var target = nodes[t];
+                var dependencies = (target.dataset.depends || "").split(/\s+/).filter(Boolean);
+                for (var d = 0; d < dependencies.length; d += 1) {
+                    var source = byId[dependencies[d]];
+                    if (!source) {
+                        continue;
+                    }
+                    var x1 = source.offsetLeft + source.offsetWidth;
+                    var y1 = source.offsetTop + source.offsetHeight / 2;
+                    var x2 = target.offsetLeft;
+                    var y2 = target.offsetTop + target.offsetHeight / 2;
+                    var bend = x1 + Math.max(18, (x2 - x1) / 2);
+                    var path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+                    path.setAttribute("d", "M " + x1 + " " + y1 + " C " + bend + " " + y1 + ", " + bend + " " + y2 + ", " + x2 + " " + y2);
+                    svg.appendChild(path);
+                }
+            }
+        }
+    }
+
     function boot() {
         renderForDate(localToday());
+        drawProjectTimelines();
         scheduleNextRefresh();
     }
 
     window.tuxedoRefreshTasksForDate = renderForDate;
+    window.addEventListener("resize", drawProjectTimelines);
     if (document.readyState === "loading") {
         document.addEventListener("DOMContentLoaded", boot);
     } else {
@@ -1068,11 +1485,45 @@ h1 {{
   color: var(--dim);
   font-size: 12px;
 }}
+.projects {{
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  overflow-x: auto;
+  margin: 18px 0 10px;
+  padding-bottom: 3px;
+}}
+.nav-label {{
+  flex: 0 0 auto;
+  color: var(--dim);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: .12em;
+  margin-right: 2px;
+}}
+.project-link {{
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: 8px;
+  align-items: baseline;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 6px 10px;
+  color: var(--project);
+  background: var(--panel);
+  text-decoration: none;
+}}
+.project-link b {{ color: var(--dim); font-size: 11px; }}
+.project-link.active {{
+  border-color: var(--project);
+  color: var(--fg);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--project) 15%, transparent);
+}}
 .contexts {{
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin: 18px 0 22px;
+  margin: 10px 0 22px;
 }}
 .context {{
   display: inline-flex;
@@ -1093,6 +1544,93 @@ h1 {{
   border-color: var(--accent);
   color: var(--fg);
 }}
+.project-overview {{
+  margin: 12px 0 30px;
+  padding: 22px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background:
+    radial-gradient(circle at 80% -60%, color-mix(in srgb, var(--project) 16%, transparent), transparent 52%),
+    var(--panel);
+}}
+.project-state {{ display: flex; gap: 8px; margin-bottom: 22px; }}
+.project-state span {{
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 8px;
+  color: var(--dim);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: .12em;
+}}
+.project-state span:last-child {{ color: var(--project); border-color: var(--project); }}
+.project-eyebrow {{ margin: 0 0 7px; color: var(--dim); font-size: 10px; font-weight: 800; letter-spacing: .14em; }}
+.project-goal {{
+  max-width: 900px;
+  margin: 0;
+  color: var(--fg);
+  font: 500 clamp(18px, 2.2vw, 27px)/1.42 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  letter-spacing: -.016em;
+}}
+.project-horizon {{ display: flex; gap: 22px; margin-top: 15px; color: var(--dim); font-size: 10px; font-weight: 700; }}
+.project-horizon b {{ color: var(--fg); font-weight: 700; }}
+.public-timeline-heading {{ display: flex; justify-content: space-between; align-items: end; gap: 18px; margin: 30px 0 10px; }}
+.public-timeline-heading span {{ color: var(--dim); font-size: 10px; font-weight: 800; letter-spacing: .13em; }}
+.public-timeline-heading h2 {{ margin: 2px 0 0; font-size: 15px; }}
+.public-timeline-heading p {{ margin: 0; color: var(--dim); font-size: 10px; }}
+.public-timeline-heading i {{ display: inline-block; width: 24px; border-top: 2px dotted var(--project); margin-right: 6px; vertical-align: middle; }}
+.public-timeline-scroll {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 9px; background: color-mix(in srgb, var(--bg) 82%, var(--panel)); }}
+.public-timeline {{ position: relative; min-width: 760px; isolation: isolate; }}
+.public-timeline::before {{
+  content: "";
+  position: absolute;
+  z-index: -2;
+  left: 132px;
+  right: 0;
+  top: 44px;
+  bottom: 0;
+  background: repeating-linear-gradient(to right, transparent 0, transparent 75px, color-mix(in srgb, var(--border) 75%, transparent) 75px, color-mix(in srgb, var(--border) 75%, transparent) 76px);
+}}
+.public-timeline-axis {{ position: absolute; left: 132px; right: 0; top: 0; height: 44px; border-bottom: 1px solid var(--border); }}
+.public-timeline-axis span {{ position: absolute; left: calc(var(--tick-left) * 100%); bottom: 9px; color: var(--dim); font-size: 9px; white-space: nowrap; }}
+.public-timeline-lane {{ position: absolute; left: 0; right: 0; height: 74px; border-bottom: 1px solid color-mix(in srgb, var(--border) 80%, transparent); }}
+.public-timeline-lane > span {{
+  position: sticky;
+  left: 0;
+  display: block;
+  width: 132px;
+  height: 100%;
+  padding: 15px 11px;
+  color: var(--dim);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--bg) 82%, var(--panel)) 82%, transparent);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}}
+.public-timeline-node {{
+  position: absolute;
+  z-index: 3;
+  left: calc(132px + (100% - 146px) * var(--node-left));
+  width: max(108px, calc((100% - 146px) * var(--node-span)));
+  max-width: 250px;
+  min-height: 43px;
+  overflow: hidden;
+  padding: 7px 9px 7px 11px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--panel) 88%, var(--project));
+  box-shadow: 0 8px 22px color-mix(in srgb, var(--bg) 65%, transparent);
+}}
+.public-timeline-node::before {{ content: ""; position: absolute; inset: 0 auto 0 0; width: 2px; background: var(--project); }}
+.public-timeline-node[data-status="done"] {{ opacity: .62; }}
+.public-timeline-node[data-status="blocked"]::before {{ background: var(--overdue); }}
+.public-timeline-node[data-status="active"]::before {{ background: var(--accent); }}
+.public-timeline-node strong {{ display: block; overflow: hidden; color: var(--fg); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }}
+.public-timeline-node small {{ display: block; margin-top: 3px; color: var(--dim); font-size: 8px; }}
+.public-timeline-edges {{ position: absolute; z-index: 1; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }}
+.public-timeline-edges path {{ fill: none; stroke: var(--project); stroke-width: 1.4; stroke-dasharray: 2 5; stroke-linecap: round; opacity: .72; }}
+.public-timeline-empty {{ position: absolute; inset: 44px 0 0 132px; display: grid; place-items: center; color: var(--dim); }}
 .task-list {{
   border-top: 1px solid transparent;
 }}
@@ -1204,6 +1742,9 @@ h1 {{
     flex-wrap: nowrap;
     padding-bottom: 4px;
   }}
+  .project-overview {{ padding: 16px 10px; }}
+  .project-horizon {{ flex-direction: column; gap: 3px; }}
+  .public-timeline-heading p {{ display: none; }}
   .context {{
     white-space: nowrap;
   }}
@@ -1246,6 +1787,7 @@ mod tests {
     fn generated_site_has_context_pages_and_due_groups() {
         let tasks = todo::parse_file(
             "(1) 2026-06-01 today @Paul due:2026-06-26\n\
+             (P) pending @Paul due:2026-06-26\n\
              (W) waiting @Tanishq\n\
              hidden t:2026-07-01 @Benjamin\n\
              x 2026-06-25 2026-06-01 finished today @Paul due:2026-06-26\n\
@@ -1296,10 +1838,12 @@ mod tests {
         assert!(!all.contains("Paul+Personal"));
         assert!(all.contains(r#"data-generated-today="2026-06-26""#));
         assert!(all.contains(r#"data-bucket="today""#));
+        assert!(all.contains(r#"data-bucket="pending""#));
         assert!(all.contains(r#"data-row-kind="primary""#));
         assert!(all.contains(r#"data-due="2026-06-26""#));
         assert!(all.contains(r#"window.tuxedoRefreshTasksForDate"#));
         assert!(all.contains("scheduleNextRefresh"));
+        assert!(all.contains(r#"{ id: "pending", label: "PENDING""#));
         assert!(!all.contains("private @Personal"));
         assert!(!all.contains("mixed private"));
         let paul = files
@@ -1311,6 +1855,8 @@ mod tests {
         assert!(paul.contains("DONE"));
         assert!(paul.contains("(1)"));
         assert!(paul.contains("Priority 1"));
+        assert!(paul.contains("PENDING"));
+        assert!(paul.contains("Pending"));
         assert!(paul.contains("finished today"));
         assert!(!paul.contains("old finished"));
         assert!(!paul.contains("mixed private"));
@@ -1387,6 +1933,104 @@ mod tests {
         let second = generate_site(&tasks, "2026-06-27", Path::new("/tmp/todo.txt"));
 
         assert_eq!(first.sync_id, second.sync_id);
+    }
+
+    #[test]
+    fn published_project_page_renders_plan_but_never_private_evidence() {
+        use crate::project_plan::{
+            NodeOrigin, NodeStatus, ProjectLane, ProjectNode, ProjectPlan, ProjectStatus,
+            ProposalState, SourceEvidence,
+        };
+
+        let tasks = todo::parse_file(
+            "Build evaluator +MedArena @Paul uid:task-public\n\
+             private discussion +MedArena @Personal uid:task-private\n",
+        );
+        let accepted = ProjectNode {
+            id: "rubric".into(),
+            title: "Draft <clinical> rubric".into(),
+            task_uid: Some("task-public".into()),
+            lane_id: Some("research".into()),
+            start: Some("2026-07-20".into()),
+            end: Some("2026-08-01".into()),
+            status: NodeStatus::Active,
+            origin: NodeOrigin::Ai,
+            proposal_state: ProposalState::Accepted,
+            source_ids: vec!["notion-secret".into()],
+            ..ProjectNode::default()
+        };
+        let suggested = ProjectNode {
+            id: "secret-suggestion".into(),
+            title: "Unapproved acquisition".into(),
+            proposal_state: ProposalState::Suggested,
+            ..ProjectNode::default()
+        };
+        let project = ProjectPlan {
+            id: "medarena".into(),
+            name: "MedArena".into(),
+            goal: "Ship a <rigorous> clinical evaluator".into(),
+            start: Some("2026-07-17".into()),
+            target: Some("2026-09-30".into()),
+            status: ProjectStatus::Active,
+            proposal_state: ProposalState::Accepted,
+            publish: true,
+            lanes: vec![ProjectLane {
+                id: "research".into(),
+                name: "Research".into(),
+            }],
+            nodes: vec![accepted, suggested],
+            evidence_ids: vec!["notion-secret".into()],
+        };
+        let private_project = ProjectPlan {
+            id: "private-plan".into(),
+            name: "PrivatePlan".into(),
+            goal: "Never publish this goal".into(),
+            publish: false,
+            ..ProjectPlan::default()
+        };
+        let catalog = ProjectCatalog {
+            revision: 4,
+            projects: vec![project, private_project],
+            evidence: vec![SourceEvidence {
+                id: "notion-secret".into(),
+                provider: "notion".into(),
+                title: "Confidential operating plan".into(),
+                summary: "PRIVATE EVIDENCE EXCERPT".into(),
+                ..SourceEvidence::default()
+            }],
+            ..ProjectCatalog::default()
+        };
+        let site = generate_site_with_projects(
+            &tasks,
+            "2026-07-17",
+            Path::new("/tmp/todo.txt"),
+            &catalog.public_projection(),
+        );
+        let files = generated_files_for_test(&site);
+        let root = files
+            .iter()
+            .find(|(path, _)| path == "tasks/index.html")
+            .map(|(_, body)| body)
+            .unwrap();
+        let project_page = files
+            .iter()
+            .find(|(path, _)| path == "tasks/projects/medarena/index.html")
+            .map(|(_, body)| body)
+            .unwrap();
+
+        assert!(root.contains("projects/medarena/"));
+        assert!(project_page.contains("Ship a &lt;rigorous&gt; clinical evaluator"));
+        assert!(project_page.contains("Draft &lt;clinical&gt; rubric"));
+        assert!(project_page.contains("public-timeline-edges"));
+        assert!(project_page.contains("data-depends"));
+        assert!(project_page.contains("Build evaluator"));
+        assert!(!project_page.contains("task-public"));
+        assert!(!project_page.contains("task-private"));
+        assert!(!project_page.contains("private discussion"));
+        assert!(!project_page.contains("Unapproved acquisition"));
+        assert!(!project_page.contains("notion-secret"));
+        assert!(!project_page.contains("PRIVATE EVIDENCE EXCERPT"));
+        assert!(!project_page.contains("Never publish this goal"));
     }
 
     fn generated_files_for_test(site: &GeneratedSite) -> Vec<(String, String)> {

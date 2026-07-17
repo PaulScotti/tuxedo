@@ -1,7 +1,7 @@
 use super::Store;
 use super::outcome::{
     AddOutcome, BulkCompleteOutcome, BulkDeleteOutcome, CompleteOutcome, DeleteOutcome,
-    EditOutcome, PriorityOutcome, Reconcile, StoreError, TagOutcome,
+    EditOutcome, PriorityOutcome, ProjectBatchOutcome, Reconcile, StoreError, TagOutcome,
 };
 use crate::recurrence::{self, RecSpec};
 use crate::todo::{self, TagError};
@@ -294,6 +294,53 @@ impl Store {
         }
     }
 
+    /// Add one project to each still-projectless task in `assignments`, using
+    /// a single history snapshot and persist. Existing explicit projects are
+    /// never augmented or replaced.
+    pub fn add_projects_bulk(&mut self, assignments: &[(usize, String)]) -> ProjectBatchOutcome {
+        match self.reconcile() {
+            Reconcile::Unchanged => {}
+            other => return ProjectBatchOutcome::Aborted(other),
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut changes = Vec::new();
+        for (abs, name) in assignments {
+            let name = name.trim();
+            if !seen.insert(*abs) {
+                continue;
+            }
+            let Some(current) = self.tasks.get(*abs) else {
+                continue;
+            };
+            if !current.projects.is_empty() {
+                continue;
+            }
+            let mut task = current.clone();
+            match task.add_project(name) {
+                Ok(true) => changes.push((*abs, task)),
+                Ok(false) => {}
+                Err(TagError::Invalid) => {
+                    return ProjectBatchOutcome::Error(StoreError::Tag(TagError::Invalid));
+                }
+                Err(TagError::Parse(error)) => {
+                    return ProjectBatchOutcome::Error(StoreError::Parse(error));
+                }
+            }
+        }
+        if changes.is_empty() {
+            return ProjectBatchOutcome::Nothing;
+        }
+        let count = changes.len();
+        self.push_history();
+        for (abs, task) in changes {
+            self.tasks[abs] = task;
+        }
+        match self.persist() {
+            Ok(()) => ProjectBatchOutcome::Applied { count },
+            Err(error) => ProjectBatchOutcome::Error(error),
+        }
+    }
+
     pub fn toggle_context(&mut self, abs: usize, name: &str) -> TagOutcome {
         let name = name.trim();
         match self.reconcile() {
@@ -446,12 +493,22 @@ fn build_next_instance(
     let next_due = recurrence::advance(anchor, spec)?;
     let next_due_str = next_due.format("%Y-%m-%d").to_string();
 
+    let parsed = todo::parse_line(raw).ok()?;
+    let parent_had_uid = parsed.uid.is_some();
     let body = todo::body_after_priority(raw);
 
     // Substitute the first `due:` with the new value, drop later `due:` dups.
     let mut out_tokens: Vec<String> = Vec::new();
     let mut due_seen = false;
     for tok in body.split_whitespace() {
+        // A recurrence is a distinct task. Never let the child inherit the
+        // parent's stable identity; append a freshly generated UID below.
+        if tok
+            .split_once(':')
+            .is_some_and(|(key, value)| key == "uid" && !value.is_empty())
+        {
+            continue;
+        }
         if let Some(rest) = tok.strip_prefix("due:")
             && !rest.is_empty()
         {
@@ -466,8 +523,15 @@ fn build_next_instance(
     if !due_seen {
         out_tokens.push(format!("due:{next_due_str}"));
     }
+    if parent_had_uid {
+        // Entropy failure must not suppress the recurring occurrence; an
+        // identity-less child is safer than reusing the parent's identity.
+        if let Ok(uid) = todo::generate_uid() {
+            out_tokens.push(format!("uid:{uid}"));
+        }
+    }
 
-    let prefix = match todo::parse_line(raw).ok().and_then(|t| t.priority) {
+    let prefix = match parsed.priority {
         Some(p) => format!("({p}) {today} "),
         None => format!("{today} "),
     };
@@ -525,6 +589,20 @@ mod tests {
         assert_eq!(store.tasks().len(), 2);
         assert_eq!(store.tasks()[1].due.as_deref(), Some("2026-05-16"));
         assert_eq!(store.tasks()[1].rec.as_deref(), Some("1w"));
+    }
+
+    #[test]
+    fn recurring_successor_gets_a_distinct_uid() {
+        let mut store = build_store("Water plants uid:parent123 rec:1w\n");
+        store.set_today("2026-05-09".to_string());
+        store.toggle_complete(0);
+        assert_eq!(store.tasks()[0].uid.as_deref(), Some("parent123"));
+        let child_uid = store.tasks()[1]
+            .uid
+            .as_deref()
+            .expect("recurring successor should have a uid");
+        assert_ne!(child_uid, "parent123");
+        assert!(todo::is_valid_uid(child_uid));
     }
 
     #[test]
@@ -676,6 +754,32 @@ mod tests {
             store.add_project(0, "health"),
             TagOutcome::Unchanged
         ));
+    }
+
+    #[test]
+    fn bulk_projects_apply_once_and_preserve_explicit_projects() {
+        let mut store = build_store("candidate review\nread paper +Papers\nrelease site\n");
+        let outcome = store.add_projects_bulk(&[
+            (0, "Hiring".into()),
+            (1, "JournalClub".into()),
+            (2, "scalingneuro".into()),
+        ]);
+        assert!(matches!(outcome, ProjectBatchOutcome::Applied { count: 2 }));
+        assert_eq!(store.tasks()[0].projects, vec!["Hiring"]);
+        assert_eq!(store.tasks()[1].projects, vec!["Papers"]);
+        assert_eq!(store.tasks()[2].projects, vec!["scalingneuro"]);
+        store.undo();
+        assert!(store.tasks()[0].projects.is_empty());
+        assert_eq!(store.tasks()[1].projects, vec!["Papers"]);
+        assert!(store.tasks()[2].projects.is_empty());
+    }
+
+    #[test]
+    fn bulk_projects_reject_invalid_name_before_mutating() {
+        let mut store = build_store("one\ntwo\n");
+        let outcome = store.add_projects_bulk(&[(0, "good".into()), (1, "two words".into())]);
+        assert!(matches!(outcome, ProjectBatchOutcome::Error(_)));
+        assert!(store.tasks().iter().all(|task| task.projects.is_empty()));
     }
 
     #[test]

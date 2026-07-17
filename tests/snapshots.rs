@@ -25,6 +25,9 @@ use tuxedo::app::{
     PriorityChooserState, RecurrenceBuilderState, SlashMenuState, Sort, View,
 };
 use tuxedo::config::Config;
+use tuxedo::project_plan::{
+    NodeKind, NodeOrigin, NodeStatus, ProjectCatalog, ProjectNode, ProjectPlan, ProposalState,
+};
 use tuxedo::recurrence::RecUnit;
 use tuxedo::sample;
 use tuxedo::ui;
@@ -255,6 +258,97 @@ fn list_with_project_filter() {
     let mut app = make_app();
     app.set_project_filter(Some("work".to_string()));
     snapshot_app("list_with_project_filter", &app);
+}
+
+#[test]
+fn project_brief_dashboard_and_editor() {
+    let dir = std::env::temp_dir().join("tuxedo-project-snapshot-fixture");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create project fixture dir");
+    let path = dir.join("todo.txt");
+    let body = "2026-07-17 Define archive policy +scalingneuro @Paul\n\
+                2026-07-18 Build upload path +scalingneuro @Paul due:2026-07-25\n\
+                2026-07-18 Publish researcher onboarding +scalingneuro @Paul due:2026-08-01\n";
+    std::fs::write(&path, body).expect("seed project fixture");
+    let catalog = ProjectCatalog {
+        revision: 4,
+        projects: vec![
+            ProjectPlan {
+                id: "prj_scalingneuro".into(),
+                name: "scalingneuro".into(),
+                goal: "Make large, quality-checked neuroimaging datasets easy to contribute and use for brain-model scaling research.".into(),
+                start: Some("2026-07-17".into()),
+                target: Some("2026-09-30".into()),
+                nodes: vec![
+                    ProjectNode {
+                        id: "policy".into(),
+                        title: "Lock the canonical raw archive policy".into(),
+                        start: Some("2026-07-17".into()),
+                        end: Some("2026-07-22".into()),
+                        status: NodeStatus::Active,
+                        ..ProjectNode::default()
+                    },
+                    ProjectNode {
+                        id: "ingest".into(),
+                        title: "Ship the contributor ingest path".into(),
+                        start: Some("2026-07-23".into()),
+                        end: Some("2026-08-08".into()),
+                        depends_on: vec!["policy".into()],
+                        ..ProjectNode::default()
+                    },
+                    ProjectNode {
+                        id: "partners".into(),
+                        kind: NodeKind::Milestone,
+                        title: "Confirm the first three repository partners".into(),
+                        start: Some("2026-07-23".into()),
+                        end: Some("2026-08-15".into()),
+                        origin: NodeOrigin::Ai,
+                        proposal_state: ProposalState::Suggested,
+                        status: NodeStatus::Suggested,
+                        ..ProjectNode::default()
+                    },
+                ],
+                evidence_ids: vec!["drive-roadmap".into(), "notion-notes".into()],
+                ..ProjectPlan::default()
+            },
+            ProjectPlan {
+                id: "prj_openneuro_partners".into(),
+                name: "openneuro-partners".into(),
+                goal: "Convert repository conversations into an initial partner cohort.".into(),
+                proposal_state: ProposalState::Suggested,
+                ..ProjectPlan::default()
+            },
+        ],
+        evidence: vec![
+            tuxedo::project_plan::SourceEvidence {
+                id: "drive-roadmap".into(),
+                provider: "google_drive".into(),
+                title: "Scaling Neuro roadmap".into(),
+                ..Default::default()
+            },
+            tuxedo::project_plan::SourceEvidence {
+                id: "notion-notes".into(),
+                provider: "notion".into(),
+                title: "Repository strategy".into(),
+                ..Default::default()
+            },
+        ],
+        ..ProjectCatalog::default()
+    };
+    catalog.save(&path).expect("save project catalog");
+    let mut app = App::new(path, body.into(), "2026-07-17".into(), Config::default());
+    app.prefs.density = Density::Compact;
+    app.prefs.layout.right = true;
+    app.prefs.sort = Sort::File;
+    app.set_project_filter(Some("scalingneuro".into()));
+    snapshot_app("project_brief_compact", &app);
+
+    app.open_project_dashboard();
+    app.set_project_dashboard_cursor(2);
+    snapshot_app("project_dashboard", &app);
+
+    app.begin_project_goal_edit();
+    snapshot_app("project_goal_editor", &app);
 }
 
 #[test]

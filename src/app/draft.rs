@@ -210,6 +210,46 @@ impl DraftState {
         }
     }
 
+    /// Delete the prior whitespace-delimited word (`Ctrl-W` / `Alt-Backspace`).
+    pub fn delete_word_backward(&mut self) {
+        let end = self.cursor.byte();
+        if end == 0 {
+            return;
+        }
+        let s = &self.text;
+        let mut start = prev_char_boundary(s, end);
+        while start > 0 && s.as_bytes()[start].is_ascii_whitespace() {
+            start = prev_char_boundary(s, start);
+        }
+        while start > 0 && !s.as_bytes()[prev_char_boundary(s, start)].is_ascii_whitespace() {
+            start = prev_char_boundary(s, start);
+        }
+        self.text.drain(start..end);
+        self.cursor = DraftCursor(start);
+        self.reset_autocomplete();
+    }
+
+    /// Delete from the start of the line to the cursor (`Ctrl-U`).
+    pub fn kill_to_start(&mut self) {
+        let pos = self.cursor.byte();
+        if pos == 0 {
+            return;
+        }
+        self.text.drain(0..pos);
+        self.cursor = DraftCursor::zero();
+        self.reset_autocomplete();
+    }
+
+    /// Delete from the cursor to the end of the line (`Ctrl-K`).
+    pub fn kill_to_end(&mut self) {
+        let pos = self.cursor.byte();
+        if pos >= self.text.len() {
+            return;
+        }
+        self.text.truncate(pos);
+        self.reset_autocomplete();
+    }
+
     /// Move to the end of the current or next word (`e`).
     pub fn move_word_end(&mut self) {
         let s = &self.text;
@@ -343,6 +383,18 @@ impl App {
     pub fn draft_delete_word_forward(&mut self) {
         self.draft.delete_word_forward();
     }
+
+    pub fn draft_delete_word_backward(&mut self) {
+        self.draft.delete_word_backward();
+    }
+
+    pub fn draft_kill_to_start(&mut self) {
+        self.draft.kill_to_start();
+    }
+
+    pub fn draft_kill_to_end(&mut self) {
+        self.draft.kill_to_end();
+    }
 }
 
 pub(super) fn prev_char_boundary(s: &str, i: usize) -> usize {
@@ -420,6 +472,30 @@ mod tests {
         app.draft_delete_forward();
         assert_eq!(app.draft.text(), "bc");
         assert_eq!(app.draft.cursor(), 0);
+    }
+
+    #[test]
+    fn draft_delete_word_backward_respects_multibyte_boundary() {
+        let mut app = build_app("");
+        app.draft_set("café com".into());
+        app.draft_delete_word_backward();
+        assert_eq!(app.draft.text(), "café ");
+        assert_eq!(app.draft.cursor(), "café ".len());
+    }
+
+    #[test]
+    fn draft_kill_to_start_and_end() {
+        let mut app = build_app("");
+        app.draft_set("hello world".into());
+        app.draft.force_cursor(6);
+        app.draft_kill_to_start();
+        assert_eq!(app.draft.text(), "world");
+        assert_eq!(app.draft.cursor(), 0);
+
+        app.draft.force_cursor(3);
+        app.draft_kill_to_end();
+        assert_eq!(app.draft.text(), "wor");
+        assert_eq!(app.draft.cursor(), 3);
     }
 
     #[test]

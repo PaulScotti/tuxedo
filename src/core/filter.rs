@@ -9,8 +9,8 @@ use std::cmp::Ordering;
 
 use chrono::{Datelike, Days, NaiveDate};
 
-use crate::app::{ContextGroup, Filter, Sort};
-use crate::search::subseq_match_ci;
+use crate::app::{ContextGroup, Filter, Sort, WeekStart};
+use crate::search::task_match_ci;
 use crate::threshold;
 use crate::todo::{self, Task};
 
@@ -24,6 +24,7 @@ pub enum ListDueBucket {
     NextWeek,
     Later,
     NoDue,
+    Pending,
     Waiting,
     Done,
 }
@@ -37,6 +38,7 @@ impl ListDueBucket {
             ListDueBucket::NextWeek => "NEXT WEEK",
             ListDueBucket::Later => "LATER",
             ListDueBucket::NoDue => "NO DUE DATE",
+            ListDueBucket::Pending => "PENDING",
             ListDueBucket::Waiting => "WAITING",
             ListDueBucket::Done => "DONE",
         }
@@ -44,20 +46,38 @@ impl ListDueBucket {
 }
 
 pub fn get_week_cutoff(today: &str) -> Option<(String, String)> {
+    get_week_cutoff_from(today, WeekStart::Sunday)
+}
+
+pub fn get_week_cutoff_from(today: &str, week_start: WeekStart) -> Option<(String, String)> {
     let today = NaiveDate::parse_from_str(today, "%Y-%m-%d").ok()?;
     let weekday = today.weekday();
 
-    let days_since_sunday = weekday.num_days_from_sunday();
-    let days_til_saturday = 6 - days_since_sunday;
+    let days_since_start = match week_start {
+        WeekStart::Sunday => weekday.num_days_from_sunday(),
+        WeekStart::Monday => weekday.num_days_from_monday(),
+    };
+    let days_until_end = 6 - days_since_start;
 
-    let this_saturday = today.checked_add_days(Days::new(days_til_saturday as u64))?;
-    let next_saturday = today.checked_add_days(Days::new((days_til_saturday + 7) as u64))?;
+    let this_week_end = today.checked_add_days(Days::new(days_until_end as u64))?;
+    let next_week_end = today.checked_add_days(Days::new((days_until_end + 7) as u64))?;
 
-    Some((this_saturday.to_string(), next_saturday.to_string()))
+    Some((this_week_end.to_string(), next_week_end.to_string()))
 }
 
 /// If the date cannot be parsed we assign to Later
 pub fn due_bucket(task: &Task, today: &str) -> ListDueBucket {
+    due_bucket_with_week_start(task, today, WeekStart::Sunday)
+}
+
+pub fn due_bucket_with_week_start(
+    task: &Task,
+    today: &str,
+    week_start: WeekStart,
+) -> ListDueBucket {
+    if task.priority == Some('P') {
+        return ListDueBucket::Pending;
+    }
     if task.priority == Some('W') {
         return ListDueBucket::Waiting;
     }
@@ -65,7 +85,7 @@ pub fn due_bucket(task: &Task, today: &str) -> ListDueBucket {
     match task.due.as_deref() {
         None => ListDueBucket::NoDue,
         Some(d) => {
-            let Some((this_week, next_week)) = get_week_cutoff(today) else {
+            let Some((this_week, next_week)) = get_week_cutoff_from(today, week_start) else {
                 return ListDueBucket::Later;
             };
 
@@ -81,16 +101,26 @@ pub fn due_bucket(task: &Task, today: &str) -> ListDueBucket {
 }
 
 pub fn sort_by_prefs(idxs: &mut [usize], tasks: &[Task], sort: Sort, today: &str) {
+    sort_by_prefs_with_week_start(idxs, tasks, sort, today, WeekStart::Sunday);
+}
+
+pub fn sort_by_prefs_with_week_start(
+    idxs: &mut [usize],
+    tasks: &[Task],
+    sort: Sort,
+    today: &str,
+    week_start: WeekStart,
+) {
     match sort {
         Sort::Priority => idxs.sort_by(cmp_priority(tasks)),
-        Sort::Due => idxs.sort_by(cmp_due(tasks, today)),
+        Sort::Due => idxs.sort_by(cmp_due(tasks, today, week_start)),
         Sort::File => { /* preserve order */ }
     }
 }
 
 /// Project / context / search predicate, shared by every view that honors
-/// user filters. `needle` matches as a case-insensitive subsequence of the
-/// task body — chars must appear in order, gaps allowed.
+/// user filters. `needle` matches as case-insensitive contiguous task-search
+/// terms against the task body.
 pub fn passes_user_filter(t: &Task, filter: &Filter, needle: Option<&str>) -> bool {
     if let Some(p) = &filter.project
         && !t.projects.iter().any(|x| x == p)
@@ -109,7 +139,7 @@ pub fn passes_user_filter(t: &Task, filter: &Filter, needle: Option<&str>) -> bo
     }
     if let Some(needle) = needle {
         let body = todo::body_after_priority(&t.raw);
-        if subseq_match_ci(body, needle).is_none() {
+        if task_match_ci(body, needle).is_none() {
             return false;
         }
     }
@@ -229,7 +259,8 @@ fn cmp_priority(tasks: &[Task]) -> impl Fn(&usize, &usize) -> Ordering + '_ {
 pub(crate) fn priority_sort_key(priority: Option<char>) -> u16 {
     match priority {
         Some(c @ '1'..='9') => u16::from(c as u8 - b'1'),
-        Some('W') => 1001,
+        Some('P') => 1001,
+        Some('W') => 1002,
         Some(c) if c.is_ascii_uppercase() => 10 + u16::from(c as u8 - b'A'),
         Some(_) => 200,
         None => 1000,
@@ -237,12 +268,16 @@ pub(crate) fn priority_sort_key(priority: Option<char>) -> u16 {
 }
 
 /// Sort by due bucket, then priority inside that bucket, then due-date.
-fn cmp_due<'a>(tasks: &'a [Task], today: &'a str) -> impl Fn(&usize, &usize) -> Ordering + 'a {
-    |&a, &b| {
+fn cmp_due<'a>(
+    tasks: &'a [Task],
+    today: &'a str,
+    week_start: WeekStart,
+) -> impl Fn(&usize, &usize) -> Ordering + 'a {
+    move |&a, &b| {
         let ta = &tasks[a];
         let tb = &tasks[b];
-        due_bucket(ta, today)
-            .cmp(&due_bucket(tb, today))
+        due_bucket_with_week_start(ta, today, week_start)
+            .cmp(&due_bucket_with_week_start(tb, today, week_start))
             .then_with(|| priority_sort_key(ta.priority).cmp(&priority_sort_key(tb.priority)))
             .then_with(|| {
                 ta.due
@@ -296,7 +331,7 @@ mod tests {
 
     #[test]
     fn priority_sort_orders_numbers_before_letters_and_none_last() {
-        let raw = "(9) p9\nplain\n(W) waiting\n(2) p2 due:2026-05-03\n(1) p1\n(A) pa\n(2) p2 earlier due:2026-05-01\n";
+        let raw = "(9) p9\nplain\n(P) pending\n(W) waiting\n(2) p2 due:2026-05-03\n(1) p1\n(A) pa\n(2) p2 earlier due:2026-05-01\n";
         let tasks = crate::todo::parse_file(raw);
         let mut idxs: Vec<usize> = (0..tasks.len()).collect();
         idxs.sort_by(cmp_priority(&tasks));
@@ -310,6 +345,7 @@ mod tests {
                 "(9) p9",
                 "(A) pa",
                 "plain",
+                "(P) pending",
                 "(W) waiting",
             ]
         );
@@ -325,10 +361,11 @@ mod tests {
                    (1) priority this week due:2026-05-08\n\
                    plain no due\n\
                    (2) priority no due\n\
+                   (P) pending today due:2026-05-06\n\
                    (W) waiting today due:2026-05-06\n";
         let tasks = crate::todo::parse_file(raw);
         let mut idxs: Vec<usize> = (0..tasks.len()).collect();
-        idxs.sort_by(cmp_due(&tasks, "2026-05-06"));
+        idxs.sort_by(cmp_due(&tasks, "2026-05-06", WeekStart::Sunday));
         let ordered: Vec<&str> = idxs.iter().map(|&i| tasks[i].raw.as_str()).collect();
         assert_eq!(
             ordered,
@@ -341,8 +378,21 @@ mod tests {
                 "plain this week due:2026-05-07",
                 "(2) priority no due",
                 "plain no due",
+                "(P) pending today due:2026-05-06",
                 "(W) waiting today due:2026-05-06",
             ]
+        );
+    }
+
+    #[test]
+    fn week_cutoff_respects_configured_start() {
+        assert_eq!(
+            get_week_cutoff_from("2026-06-18", WeekStart::Sunday),
+            Some(("2026-06-20".into(), "2026-06-27".into()))
+        );
+        assert_eq!(
+            get_week_cutoff_from("2026-06-18", WeekStart::Monday),
+            Some(("2026-06-21".into(), "2026-06-28".into()))
         );
     }
 

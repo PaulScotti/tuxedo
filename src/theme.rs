@@ -49,6 +49,7 @@ impl Theme {
             '9' => Color::Rgb(0xab, 0xb2, 0xbf),
             'A' => self.pri_a,
             'B' => self.pri_b,
+            'P' => self.pri_b,
             'C' => self.pri_c,
             'D' => self.pri_d,
             _ => self.pri_other,
@@ -497,6 +498,7 @@ matched = #b58900
         assert_eq!(t.matched, Color::Rgb(0xb5, 0x89, 0x00));
         // priority_color stays wired through the parsed theme
         assert_eq!(t.priority_color('A'), Color::Rgb(0xdc, 0x32, 0x2f));
+        assert_eq!(t.priority_color('P'), t.pri_b);
         assert_eq!(t.priority_color('Z'), Color::Rgb(0x6c, 0x71, 0xc4));
     }
 

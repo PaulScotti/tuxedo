@@ -1,17 +1,20 @@
 #![warn(clippy::unwrap_used)]
-
 pub mod action;
+pub mod ai_project;
 pub mod app;
 pub mod calendar;
 pub mod cli;
 pub mod clipboard;
 pub mod cmd;
 pub mod config;
+pub mod config_watcher;
 pub mod core;
 pub mod gcal;
 pub mod inbox;
 pub mod keybinds;
 pub mod nl;
+pub mod note;
+pub mod project_plan;
 pub mod recurrence;
 pub mod sample;
 pub mod search;

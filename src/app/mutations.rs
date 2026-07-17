@@ -4,13 +4,14 @@
 //! All task logic (recurrence, persistence, reconciliation) lives in the store.
 
 use super::App;
-use super::types::AddOutcome;
+use super::types::{AddOutcome, View};
 use crate::core::AddOutcome as CoreAdd;
 use crate::core::{
     ArchiveDeleteOutcome, ArchiveOutcome, CompleteOutcome, DeleteOutcome, EditOutcome,
     PriorityOutcome, TagOutcome, UnarchiveOutcome, UndoOutcome,
 };
 use crate::nl;
+use crate::note;
 
 const DEFAULT_NEW_TASK_CONTEXT: &str = "@Paul";
 
@@ -46,6 +47,15 @@ impl App {
 
     pub fn set_priority(&mut self, abs: usize, priority: char) {
         match self.store.set_priority_at(abs, Some(priority)) {
+            PriorityOutcome::Changed { abs, .. } => self.after_mutation(abs),
+            PriorityOutcome::Aborted(r) => self.handle_reconcile_abort(r),
+            PriorityOutcome::OutOfRange => {}
+            PriorityOutcome::Error(e) => self.flash(format!("priority failed: {e}")),
+        }
+    }
+
+    pub fn clear_priority(&mut self, abs: usize) {
+        match self.store.set_priority_at(abs, None) {
             PriorityOutcome::Changed { abs, .. } => self.after_mutation(abs),
             PriorityOutcome::Aborted(r) => self.handle_reconcile_abort(r),
             PriorityOutcome::OutOfRange => {}
@@ -96,8 +106,13 @@ impl App {
         let text = with_default_context(text);
         match self.store.add_finalized(&text) {
             CoreAdd::Added { abs } => {
-                self.flash("added");
+                let ai_project = self.start_ai_project_for(abs);
                 self.after_mutation(abs);
+                match ai_project {
+                    Ok(true) => self.flash("added; AI categorizing project..."),
+                    Ok(false) => self.flash("added"),
+                    Err(error) => self.flash(error),
+                }
                 AddOutcome::Saved
             }
             CoreAdd::Empty => AddOutcome::Empty,
@@ -163,6 +178,94 @@ impl App {
             TagOutcome::Aborted(r) => self.handle_reconcile_abort(r),
             TagOutcome::Error(e) => self.flash(format!("invalid: {e}")),
         }
+    }
+
+    pub fn open_note_for_current(&mut self) {
+        self.open_note_for_current_with_create(false);
+    }
+
+    pub fn create_or_open_note_for_current(&mut self) {
+        self.open_note_for_current_with_create(true);
+    }
+
+    fn open_note_for_current_with_create(&mut self, create: bool) {
+        let Some(task) = self.cur_task().cloned() else {
+            return;
+        };
+        let target = match note::target_for_task(&task, self.notes_dir()) {
+            Ok(target) => target,
+            Err(error) => {
+                self.flash(format!("note unavailable: {error}"));
+                return;
+            }
+        };
+
+        match note::safe_existing_path(self.notes_dir(), &target) {
+            Ok(path) => {
+                self.queue_editor_path(path);
+                return;
+            }
+            Err(error) if error.is_not_found() => {}
+            Err(error) => {
+                self.flash(format!("note unavailable: {error}"));
+                return;
+            }
+        }
+
+        if !create {
+            self.flash(if target.existed_in_task {
+                "note missing; press O to create"
+            } else {
+                "no note; press O to create"
+            });
+            return;
+        }
+        if !target.existed_in_task && matches!(self.view(), View::Archive) {
+            self.flash("archived task has no note");
+            return;
+        }
+
+        let contents = note::note_template(&task);
+        let created_path = match note::create_note_file(self.notes_dir(), &target, &contents) {
+            Ok(path) => path,
+            Err(error) => {
+                self.flash(format!("note create failed: {error}"));
+                return;
+            }
+        };
+
+        if !target.existed_in_task {
+            let Some(abs) = self.cur_task_index_in_tasks() else {
+                let _ = std::fs::remove_file(&created_path);
+                return;
+            };
+            let token = match note::token_for_rel(&target.rel) {
+                Ok(token) => token,
+                Err(error) => {
+                    let _ = std::fs::remove_file(&created_path);
+                    self.flash(format!("note link failed: {error}"));
+                    return;
+                }
+            };
+            match self.store.append_at(abs, &token) {
+                EditOutcome::Saved { abs } => self.after_mutation(abs),
+                EditOutcome::Aborted(reason) => {
+                    let _ = std::fs::remove_file(&created_path);
+                    self.handle_reconcile_abort(reason);
+                    return;
+                }
+                EditOutcome::Error(error) => {
+                    let _ = std::fs::remove_file(&created_path);
+                    self.flash(format!("note link failed: {error}"));
+                    return;
+                }
+                EditOutcome::Empty | EditOutcome::OutOfRange | EditOutcome::TermNotFound => {
+                    let _ = std::fs::remove_file(&created_path);
+                    return;
+                }
+            }
+        }
+        self.queue_editor_path(created_path);
     }
 
     pub fn undo(&mut self) {
@@ -239,13 +342,25 @@ fn with_default_context(text: String) -> String {
 }
 
 fn has_context_token(text: &str) -> bool {
-    text.split_whitespace()
-        .any(|tok| tok.strip_prefix('@').is_some_and(|ctx| !ctx.is_empty()))
+    crate::todo::tokens(text).into_iter().any(|token| {
+        token
+            .raw
+            .strip_prefix('@')
+            .is_some_and(|ctx| !ctx.is_empty())
+    })
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use crate::app::test_support::{build_app, test_path};
+    use crate::config::Config;
+
+    fn build_app_with_config(raw: &str, config: Config) -> crate::app::App {
+        let path = test_path();
+        std::fs::write(&path, raw).expect("seed app-test todo file");
+        crate::app::App::new(path, raw.to_string(), "2026-05-06".into(), config)
+    }
 
     #[test]
     fn open_file_rebinds_path_body_and_resets_cursor() {
@@ -308,6 +423,74 @@ mod tests {
         assert_eq!(app.tasks()[0].contexts, vec!["home"]);
         assert_eq!(app.tasks()[0].raw, "a @home");
         assert_eq!(app.flash_active(), Some("invalid context name"));
+    }
+
+    #[test]
+    fn create_note_writes_then_links_and_queues_editor() {
+        let notes = test_path().with_extension("notes");
+        let mut app = build_app_with_config(
+            "Write PR summary +work @desk\n",
+            Config {
+                notes_dir: Some(notes.to_string_lossy().into_owned()),
+                ..Config::default()
+            },
+        );
+        app.create_or_open_note_for_current();
+        let linked = app.tasks()[0].notes.first().expect("note token").clone();
+        let path = notes.join(linked);
+        assert!(path.is_file());
+        assert_eq!(
+            app.take_pending_editor_path(),
+            Some(path.canonicalize().unwrap())
+        );
+        assert!(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .starts_with("# Write PR summary\n")
+        );
+        let _ = std::fs::remove_dir_all(notes);
+    }
+
+    #[test]
+    fn note_traversal_is_rejected_without_mutating_task() {
+        let notes = test_path().with_extension("notes");
+        let raw = r#"Task note:"../outside.md""#;
+        let mut app = build_app_with_config(
+            raw,
+            Config {
+                notes_dir: Some(notes.to_string_lossy().into_owned()),
+                ..Config::default()
+            },
+        );
+        app.create_or_open_note_for_current();
+        assert_eq!(app.tasks()[0].raw, raw);
+        assert!(app.take_pending_editor_path().is_none());
+        assert!(
+            app.flash_active()
+                .is_some_and(|message| message.contains("parent traversal"))
+        );
+        assert!(!notes.exists());
+    }
+
+    #[test]
+    fn opens_existing_quoted_multiword_note() {
+        let notes = test_path().with_extension("notes");
+        let path = notes.join("projects/Work Brief.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "# Existing\n").unwrap();
+        let mut app = build_app_with_config(
+            r#"Task note:"projects/Work Brief.md""#,
+            Config {
+                notes_dir: Some(notes.to_string_lossy().into_owned()),
+                ..Config::default()
+            },
+        );
+        app.open_note_for_current();
+        assert_eq!(
+            app.take_pending_editor_path(),
+            Some(path.canonicalize().unwrap())
+        );
+        let _ = std::fs::remove_dir_all(notes);
     }
 
     #[test]

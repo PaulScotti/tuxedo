@@ -17,6 +17,7 @@ pub mod help;
 pub mod hyperlinks;
 pub mod list;
 pub mod logo;
+pub mod project;
 pub mod settings;
 pub mod share;
 pub mod status;
@@ -149,6 +150,31 @@ pub fn draw(frame: &mut Frame, app: &App) {
             let r = palette_rect(area);
             frame.render_widget(Clear, r);
             theme_picker::render(frame, r, app);
+        }
+        Mode::ProjectDashboard | Mode::ProjectEdit => {
+            frame.render_widget(Clear, body_area);
+            if let Some(project) = app.project_display_for_dashboard() {
+                project::render_dashboard(
+                    frame,
+                    body_area,
+                    theme,
+                    &project,
+                    app.project_dashboard_cursor(),
+                    app.project_dashboard_scroll_cell(),
+                );
+            }
+            if app.mode == Mode::ProjectEdit {
+                let r = prompt_rect(area);
+                frame.render_widget(Clear, r);
+                project::render_editor(
+                    frame,
+                    r,
+                    theme,
+                    app.project_edit_label(),
+                    app.draft.text(),
+                    app.draft.cursor(),
+                );
+            }
         }
         Mode::Welcome => {
             let r = welcome_rect(area);

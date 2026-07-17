@@ -1,0 +1,3 @@
+# Ratatui snapshots intentionally preserve every terminal cell, including
+# trailing padding, so width regressions remain visible.
+tests/snapshots/*.snap whitespace=-trailing-space

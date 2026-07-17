@@ -27,6 +27,7 @@ use crate::inbox;
 
 pub mod assets;
 pub mod net;
+mod projects;
 pub mod qr;
 
 /// Public-facing handle returned to the TUI after a successful bind.
@@ -104,6 +105,22 @@ fn handle(req: Request, todo_path: &Path, token: &str) -> Result<()> {
                 assets::ICON_SVG.as_bytes().to_vec(),
             );
         }
+        (Method::Get, "/style.css") => {
+            return respond(
+                req,
+                200,
+                "text/css; charset=utf-8",
+                assets::STYLE_CSS.as_bytes().to_vec(),
+            );
+        }
+        (Method::Get, "/app.js") => {
+            return respond(
+                req,
+                200,
+                "text/javascript; charset=utf-8",
+                assets::APP_JS.as_bytes().to_vec(),
+            );
+        }
         _ => {}
     }
 
@@ -119,11 +136,24 @@ fn handle(req: Request, todo_path: &Path, token: &str) -> Result<()> {
             "text/html; charset=utf-8",
             assets::INDEX_HTML.as_bytes().to_vec(),
         ),
+        (Method::Get, "/manifest.webmanifest") => respond(
+            req,
+            200,
+            "application/manifest+json; charset=utf-8",
+            assets::MANIFEST.as_bytes().to_vec(),
+        ),
         (Method::Get, "/tasks") => {
             let body = build_tasks_view(todo_path)?;
             respond(req, 200, "text/plain; charset=utf-8", body.into_bytes())
         }
+        (Method::Get, "/projects") => projects::handle_list(req, todo_path),
         (Method::Post, "/add") => handle_add(req, todo_path),
+        (Method::Post, path) if path.starts_with("/projects/") => {
+            projects::handle_create(req, todo_path, path)
+        }
+        (Method::Patch, path) if path.starts_with("/projects/") => {
+            projects::handle_patch(req, todo_path, path)
+        }
         _ => respond(req, 404, "text/plain; charset=utf-8", b"not found".to_vec()),
     }
 }
@@ -204,19 +234,50 @@ fn build_tasks_view(todo_path: &Path) -> Result<String> {
 }
 
 fn respond(req: Request, status: u16, content_type: &str, body: Vec<u8>) -> Result<()> {
-    let header = Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes())
-        .map_err(|_| anyhow!("invalid content-type header"))?;
+    let mut headers = vec![header("Content-Type", content_type)?];
+    headers.push(header("Cache-Control", "no-store")?);
+    headers.push(header("Referrer-Policy", "no-referrer")?);
+    headers.push(header("X-Content-Type-Options", "nosniff")?);
+    headers.push(header("X-Frame-Options", "DENY")?);
+    headers.push(header("Cross-Origin-Resource-Policy", "same-origin")?);
+    headers.push(header(
+        "Content-Security-Policy",
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    )?);
     let len = body.len();
     let cursor = std::io::Cursor::new(body);
-    let resp = Response::new(StatusCode(status), vec![header], cursor, Some(len), None);
+    let resp = Response::new(StatusCode(status), headers, cursor, Some(len), None);
     req.respond(resp).context("writing response")
+}
+
+pub(super) fn respond_json(req: Request, status: u16, value: &serde_json::Value) -> Result<()> {
+    let body = serde_json::to_vec(value).context("serializing JSON response")?;
+    respond(req, status, "application/json; charset=utf-8", body)
+}
+
+fn header(name: &str, value: &str) -> Result<Header> {
+    Header::from_bytes(name.as_bytes(), value.as_bytes())
+        .map_err(|_| anyhow!("invalid response header {name}"))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
     use std::time::Duration;
+
+    fn http_get(port: u16, path: &str) -> String {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
 
     #[test]
     fn strip_token_prefix_matches_exact() {
@@ -293,5 +354,63 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         let resp = std::net::TcpStream::connect(("127.0.0.1", info.port));
         assert!(resp.is_ok(), "server should accept TCP connections");
+    }
+
+    #[test]
+    fn protected_app_has_security_headers_and_external_assets() {
+        let dir = std::env::temp_dir().join(format!(
+            "tuxedo-serve-security-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let todo_path = dir.join("todo.txt");
+        std::fs::write(&todo_path, "").unwrap();
+        let token = net::generate_token().unwrap();
+        let info = start(todo_path, token.clone(), 0).unwrap();
+        let response = http_get(info.port, &format!("/t/{token}/"));
+        let lower = response.to_ascii_lowercase();
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(lower.contains("content-security-policy:"));
+        assert!(lower.contains("referrer-policy: no-referrer"));
+        assert!(lower.contains("x-content-type-options: nosniff"));
+        assert!(lower.contains("cache-control: no-store"));
+        assert!(response.contains("/style.css"));
+        assert!(response.contains("/app.js"));
+        assert!(response.contains("id=\"capture\""));
+        assert!(response.contains("id=\"timeline\""));
+    }
+
+    #[test]
+    fn project_api_is_indistinguishable_with_wrong_token() {
+        let dir = std::env::temp_dir().join(format!(
+            "tuxedo-serve-project-token-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let todo_path = dir.join("todo.txt");
+        std::fs::write(&todo_path, "").unwrap();
+        let token = net::generate_token().unwrap();
+        let info = start(todo_path, token, 0).unwrap();
+        let wrong = "b".repeat(64);
+        let response = http_get(info.port, &format!("/t/{wrong}/projects"));
+        assert!(response.starts_with("HTTP/1.1 404"));
+        assert!(response.ends_with("not found"));
+    }
+
+    #[test]
+    fn embedded_project_assets_keep_capture_and_avoid_inline_code() {
+        assert!(assets::INDEX_HTML.contains("id=\"capture\""));
+        assert!(assets::INDEX_HTML.contains("id=\"project-editor\""));
+        assert_eq!(assets::INDEX_HTML.matches("formnovalidate").count(), 4);
+        assert!(assets::INDEX_HTML.contains("src=\"/app.js\""));
+        assert!(!assets::INDEX_HTML.contains("<script>"));
+        assert!(!assets::INDEX_HTML.contains("<style>"));
+        assert!(assets::APP_JS.contains("drawDependencies"));
+        assert!(assets::STYLE_CSS.contains("stroke-dasharray"));
+        assert!(assets::STYLE_CSS.contains("[hidden] { display: none !important; }"));
     }
 }

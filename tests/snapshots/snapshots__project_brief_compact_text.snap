@@ -1,0 +1,36 @@
+---
+source: tests/snapshots.rs
+expression: buffer_to_text(&buf)
+---
+ FILTERS                   ▶▮◀ /var/folders/f2/k9lmy89x1qsgwqc1gx2 PROJECT +scalingneuro            
+                                                                   Big Picture [open]               
+ PROJECTS                   1 ▸     Define archive policy +scaling Make large, quality-checked      
+ ▸ +scalingneuro     3      2       Build upload path +scalingneur neuroimaging datasets easy to    
+   ◇+openneuro-partners  0  3       Publish researcher onboarding  contribute and use for           
+                                                                   brain-model scaling research.    
+ COMBOS                                                                                             
+   Paul+Personal     3                                             target  2026-09-30               
+   Employees         0                                             TIMELINE                         
+   C-Suite           3                                             07-17→07-22 ┊  ◉ Lock the can…   
+   No Context        0                                                   ┊                          
+                                                                   07-23→08-08 └··○ Ship the con…   
+ CONTEXTS                                                                ┊                          
+   @Paul             3                                             07-23→08-15 ├··◇ Confirm the …   
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+ NORMAL   j/k · n new · r reschedule · x done · / search · ? h3 open · 2026-07-17 · tuxedo 2026.7.1

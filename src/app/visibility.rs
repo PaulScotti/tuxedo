@@ -54,7 +54,13 @@ impl App {
             })
             .collect();
 
-        filter::sort_by_prefs(&mut idxs, tasks, self.prefs.sort, today);
+        filter::sort_by_prefs_with_week_start(
+            &mut idxs,
+            tasks,
+            self.prefs.sort,
+            today,
+            self.prefs.week_start,
+        );
 
         let mut groups: Vec<GroupKey> = match self.prefs.sort {
             Sort::File => vec![GroupKey::None; idxs.len()],
@@ -64,7 +70,13 @@ impl App {
                 .collect(),
             Sort::Due => idxs
                 .iter()
-                .map(|&i| GroupKey::ListDue(filter::due_bucket(&tasks[i], today)))
+                .map(|&i| {
+                    GroupKey::ListDue(filter::due_bucket_with_week_start(
+                        &tasks[i],
+                        today,
+                        self.prefs.week_start,
+                    ))
+                })
                 .collect(),
         };
 
@@ -155,11 +167,27 @@ mod tests {
     use crate::core::filter::ListDueBucket;
 
     #[test]
-    fn search_matches_subsequence() {
-        let mut app = build_app("2026-05-01 Call dentist\n2026-05-01 buy milk\n");
-        app.filter.search = "cade".into();
+    fn search_matches_case_insensitive_contiguous_terms() {
+        let mut app = build_app(
+            "2026-05-01 Email Wu about demo\n\
+             2026-05-01 work on follow up\n\
+             2026-05-01 buy milk\n",
+        );
+        app.filter.search = "wu".into();
         app.recompute_visible();
         assert_eq!(app.visible_indices().len(), 1);
+        assert_eq!(
+            app.tasks()[app.visible_indices()[0]].raw,
+            "2026-05-01 Email Wu about demo"
+        );
+
+        app.filter.search = "WU email".into();
+        app.recompute_visible();
+        assert_eq!(app.visible_indices().len(), 1);
+        assert_eq!(
+            app.tasks()[app.visible_indices()[0]].raw,
+            "2026-05-01 Email Wu about demo"
+        );
     }
 
     #[test]
@@ -240,19 +268,21 @@ mod tests {
                    d due:2026-05-15\n\
                    e due:2026-05-25\n\
                    f\n\
+                   (P) h due:2026-05-06\n\
                    (W) g due:2026-05-06\n";
         let mut app = build_app(raw);
         app.prefs.sort = Sort::Due;
         app.recompute_visible();
         let groups = app.visible_groups();
-        assert_eq!(groups.len(), 7);
+        assert_eq!(groups.len(), 8);
         assert_eq!(groups[0], GroupKey::ListDue(ListDueBucket::Overdue));
         assert_eq!(groups[1], GroupKey::ListDue(ListDueBucket::Today));
         assert_eq!(groups[2], GroupKey::ListDue(ListDueBucket::ThisWeek));
         assert_eq!(groups[3], GroupKey::ListDue(ListDueBucket::NextWeek));
         assert_eq!(groups[4], GroupKey::ListDue(ListDueBucket::Later));
         assert_eq!(groups[5], GroupKey::ListDue(ListDueBucket::NoDue));
-        assert_eq!(groups[6], GroupKey::ListDue(ListDueBucket::Waiting));
+        assert_eq!(groups[6], GroupKey::ListDue(ListDueBucket::Pending));
+        assert_eq!(groups[7], GroupKey::ListDue(ListDueBucket::Waiting));
     }
 
     #[test]

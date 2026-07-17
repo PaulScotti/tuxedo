@@ -10,12 +10,14 @@ pub(crate) fn test_path() -> std::path::PathBuf {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static N: AtomicUsize = AtomicUsize::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("tuxedo-test-{}-{}.txt", std::process::id(), n))
+    let dir = std::env::temp_dir().join(format!("tuxedo-test-{}-{}", std::process::id(), n));
+    std::fs::create_dir_all(&dir).expect("create isolated app-test directory");
+    dir.join("todo.txt")
 }
 
 pub(crate) fn build_app(raw: &str) -> App {
     let path = test_path();
-    std::fs::write(&path, raw).unwrap();
+    std::fs::write(&path, raw).expect("seed app-test todo file");
     App::new(
         path,
         raw.to_string(),

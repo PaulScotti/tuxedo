@@ -7,7 +7,7 @@ impl App {
     /// first project (falling back to the current filter, then alphabetical
     /// first). Inside the picker, j/k cycle through projects.
     pub fn enter_pick_project(&mut self) {
-        let all = unique_values(self.store.tasks(), |t| &t.projects);
+        let all = self.project_names_for_navigation();
         if all.is_empty() {
             self.flash("no projects");
             return;
@@ -106,7 +106,7 @@ impl App {
     pub fn pick_step(&mut self, forward: bool) {
         match self.mode {
             Mode::PickProject => {
-                let all = unique_values(self.store.tasks(), |t| &t.projects);
+                let all = self.project_names_for_navigation();
                 if all.is_empty() {
                     return;
                 }
@@ -146,7 +146,7 @@ impl App {
     }
 
     fn flash_pick_project(&mut self) {
-        let all = unique_values(self.store.tasks(), |t| &t.projects);
+        let all = self.project_names_for_navigation();
         if let Some(cur) = self.filter.project.clone() {
             let pos = position_of(&all, &cur);
             self.flash(format!("+{}  ({}/{})", cur, pos + 1, all.len()));

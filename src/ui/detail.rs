@@ -8,7 +8,7 @@ use ratatui::widgets::Paragraph;
 use crate::app::{App, GcalTodayStatus};
 use crate::gcal::SyncedTaskEvent;
 use crate::theme::Theme;
-use crate::todo::Task;
+use crate::todo::{self, Task};
 use crate::ui::task_row::{due_label, due_token_style, is_url_token, url_token_style};
 
 const CALENDAR_BLOCK_MINUTES: usize = 15;
@@ -16,6 +16,11 @@ const CALENDAR_BLOCK_MINUTES: usize = 15;
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme();
     super::fill_bg(frame, area, Style::default().bg(theme.panel));
+
+    if let Some(project) = app.project_display_for_filter() {
+        crate::ui::project::render_compact(frame, area, theme, &project);
+        return;
+    }
 
     let [detail_area, calendar_area] =
         Layout::vertical([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)]).areas(area);
@@ -89,6 +94,15 @@ fn build_detail_lines<'a>(
             priority_value,
         ],
     ));
+    if !t.notes.is_empty() {
+        rows.push(line_panel(
+            theme,
+            vec![
+                Span::styled(" notes     ", Style::default().fg(theme.dim)),
+                Span::styled(t.notes.join(" · "), Style::default().fg(theme.accent)),
+            ],
+        ));
+    }
     rows.push(line_panel(
         theme,
         vec![
@@ -252,7 +266,7 @@ fn wrap_words(s: &str, width: usize) -> Vec<Vec<&str>> {
     let mut out: Vec<Vec<&str>> = Vec::new();
     let mut acc: Vec<&str> = Vec::new();
     let mut acc_len = 0;
-    for word in s.split_whitespace() {
+    for word in todo::tokens(s).into_iter().map(|token| token.raw) {
         let wlen = word.chars().count();
         let extra = if acc.is_empty() { 0 } else { 1 };
         if acc_len + wlen + extra > width && !acc.is_empty() {
@@ -418,6 +432,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

@@ -9,13 +9,13 @@ expression: buffer_to_text(&buf)
    +health           3      2   (A) Call dentist to reschedule cle due       2026-05-06  today      
    +finance          2     (3)  PRIORITY B  ────────────────────── projects  +work                  
    +home            ┌ tuxedo · command ────────────────────────────────────────┐ptop                
-   +learning        │ > arch█  4 matches                                       │                    
+   +learning        │ > arch█  5 matches                                       │                    
    +personal        │──────────────────────────────────────────────────────────│                    
    +travel          │ ▶ archive completed tasks                              A │                    
                     │   toggle archive view                                  a │1 Finish Q2 board   
- COMBOS             │   fuzzy search                                         / │aptop               
-   Paul+Personal    │   save search as filter                               fs │6                   
-   Employees        │                                                          │                    
+ COMBOS             │   open active project dashboard                    Enter │aptop               
+   Paul+Personal    │   search tasks                                         / │6                   
+   Employees        │   save search as filter                               fs │                    
    C-Suite          │                                                          │                    
    No Context       │                                                          │                    
                     │                                                          │                    
@@ -33,4 +33,4 @@ expression: buffer_to_text(&buf)
                                                                                                     
                                                                                                     
                                                                                                     
- COMMAND   type to filter · Enter run · Esc cancel           18 open · 2026-05-06 · tuxedo 2026.6.3
+ COMMAND   type to filter · Enter run · Esc cancel           18 open · 2026-05-06 · tuxedo 2026.7.1

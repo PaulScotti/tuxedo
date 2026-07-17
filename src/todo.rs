@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+use std::ops::Range;
 use std::path::Path;
 
 /// Why a line couldn't be parsed into a `Task`. Only `Empty` exists today —
@@ -26,6 +28,26 @@ pub enum TagError {
     Invalid,
     Parse(ParseError),
 }
+
+/// Why assigning a stable `uid:` token failed.
+#[derive(Debug)]
+pub enum UidError {
+    Invalid,
+    Random(getrandom::Error),
+    Parse(ParseError),
+}
+
+impl std::fmt::Display for UidError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid => f.write_str("invalid uid"),
+            Self::Random(error) => write!(f, "uid generation failed: {error}"),
+            Self::Parse(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for UidError {}
 
 impl std::fmt::Display for TagError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -58,6 +80,210 @@ pub struct Task {
     /// or `"-3d"`. Stored unparsed for round-trip integrity; the visibility
     /// filter parses it on demand via `crate::threshold`.
     pub threshold: Option<String>,
+    /// Stable machine identity used by project plans and calendar sync.
+    /// Kept as an ordinary todo.txt `uid:value` extension for compatibility.
+    pub uid: Option<String>,
+    /// Note paths attached with `note:path` or `note:"path with spaces"`.
+    /// Values are decoded, while `raw` keeps the original spelling intact.
+    pub notes: Vec<String>,
+}
+
+/// A whitespace-delimited todo.txt token. A complete quoted `key:"value"`
+/// extension is represented as one token even when its value contains spaces.
+/// Malformed or unterminated quotes deliberately fall back to ordinary words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoToken<'a> {
+    pub raw: &'a str,
+    pub range: Range<usize>,
+    pub key_value: Option<KeyValueToken<'a>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyValueToken<'a> {
+    pub key: &'a str,
+    /// The value without surrounding quotes, but before escape decoding.
+    pub raw_value: &'a str,
+    pub quoted: bool,
+}
+
+impl KeyValueToken<'_> {
+    /// Decode the two escapes needed by quoted metadata. Unknown escapes are
+    /// preserved literally so reading and re-rendering never loses data.
+    pub fn value(&self) -> String {
+        if !self.quoted {
+            return self.raw_value.to_string();
+        }
+        let mut out = String::with_capacity(self.raw_value.len());
+        let mut chars = self.raw_value.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '\\' {
+                out.push(ch);
+                continue;
+            }
+            match chars.next() {
+                Some(next @ ('\\' | '"')) => out.push(next),
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push('\\'),
+            }
+        }
+        out
+    }
+}
+
+/// Tokenize todo.txt metadata without interpreting shell syntax. Only a
+/// complete `key:"..."` whose closing quote is followed by whitespace/EOL
+/// receives quoted-token semantics; this makes partial edits safe.
+pub fn tokens(input: &str) -> Vec<TodoToken<'_>> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < input.len() {
+        cursor = skip_whitespace(input, cursor);
+        if cursor == input.len() {
+            break;
+        }
+        let start = cursor;
+
+        let quoted_prefix = quoted_kv_prefix(input, start);
+        if let Some((key_end, value_start)) = quoted_prefix
+            && let Some((value_end, token_end)) = complete_quoted_value(input, value_start)
+            && token_end_boundary(input, token_end)
+            && value_end > value_start
+        {
+            out.push(TodoToken {
+                raw: &input[start..token_end],
+                range: start..token_end,
+                key_value: Some(KeyValueToken {
+                    key: &input[start..key_end],
+                    raw_value: &input[value_start..value_end],
+                    quoted: true,
+                }),
+            });
+            cursor = token_end;
+            continue;
+        }
+
+        let end = find_whitespace(input, start);
+        let raw = &input[start..end];
+        let key_value = if quoted_prefix.is_some() {
+            // A token that began like quoted metadata but did not close
+            // cleanly is plain text, never a partially accepted key/value.
+            None
+        } else {
+            raw.split_once(':').and_then(|(key, value)| {
+                (is_valid_key(key) && !value.is_empty()).then_some(KeyValueToken {
+                    key,
+                    raw_value: value,
+                    quoted: false,
+                })
+            })
+        };
+        out.push(TodoToken {
+            raw,
+            range: start..end,
+            key_value,
+        });
+        cursor = end;
+    }
+    out
+}
+
+fn skip_whitespace(input: &str, mut cursor: usize) -> usize {
+    while cursor < input.len() {
+        let ch = input[cursor..]
+            .chars()
+            .next()
+            .expect("cursor is inside input");
+        if !ch.is_whitespace() {
+            break;
+        }
+        cursor += ch.len_utf8();
+    }
+    cursor
+}
+
+fn find_whitespace(input: &str, mut cursor: usize) -> usize {
+    while cursor < input.len() {
+        let ch = input[cursor..]
+            .chars()
+            .next()
+            .expect("cursor is inside input");
+        if ch.is_whitespace() {
+            break;
+        }
+        cursor += ch.len_utf8();
+    }
+    cursor
+}
+
+fn quoted_kv_prefix(input: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let first = *bytes.get(start)?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let mut cursor = start + 1;
+    while bytes
+        .get(cursor)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        cursor += 1;
+    }
+    if bytes.get(cursor) != Some(&b':') || bytes.get(cursor + 1) != Some(&b'"') {
+        return None;
+    }
+    Some((cursor, cursor + 2))
+}
+
+fn complete_quoted_value(input: &str, mut cursor: usize) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'\\' => {
+                // A trailing escape leaves the quote malformed. Otherwise the
+                // escaped byte cannot terminate the value.
+                cursor = cursor.checked_add(2)?;
+                if cursor > bytes.len() {
+                    return None;
+                }
+            }
+            b'"' => return Some((cursor, cursor + 1)),
+            _ => cursor += 1,
+        }
+    }
+    None
+}
+
+fn token_end_boundary(input: &str, end: usize) -> bool {
+    end == input.len() || input[end..].chars().next().is_some_and(char::is_whitespace)
+}
+
+/// Return every decoded value for `key`, in source order.
+pub fn kv_values(input: &str, key: &str) -> Vec<String> {
+    tokens(input)
+        .into_iter()
+        .filter_map(|token| {
+            token
+                .key_value
+                .filter(|metadata| metadata.key == key)
+                .map(|metadata| metadata.value())
+        })
+        .collect()
+}
+
+/// Format a metadata value so it remains one safely parseable token.
+pub fn format_kv(key: &str, value: &str) -> Option<String> {
+    if !is_valid_key(key) || value.is_empty() || value.chars().any(char::is_control) {
+        return None;
+    }
+    if value.chars().any(char::is_whitespace) || value.contains('"') || value.contains('\\') {
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        Some(format!(r#"{key}:"{escaped}""#))
+    } else {
+        Some(format!("{key}:{value}"))
+    }
 }
 
 pub fn parse_line(raw: &str) -> Result<Task, ParseError> {
@@ -96,6 +322,8 @@ pub fn parse_line(raw: &str) -> Result<Task, ParseError> {
     let rec = find_kv(rest, "rec");
     let length = find_kv(rest, "l");
     let threshold = find_kv(rest, "t");
+    let uid = find_kv(rest, "uid");
+    let notes = kv_values(rest, "note");
 
     Ok(Task {
         raw: line.to_string(),
@@ -109,6 +337,8 @@ pub fn parse_line(raw: &str) -> Result<Task, ParseError> {
         rec,
         length,
         threshold,
+        uid,
+        notes,
     })
 }
 
@@ -161,8 +391,8 @@ fn take_priority_prefix(s: &str) -> Option<(char, &str)> {
 
 fn collect_tokens(s: &str, sigil: char) -> Vec<String> {
     let mut out = Vec::new();
-    for tok in s.split_whitespace() {
-        if let Some(rest) = tok.strip_prefix(sigil)
+    for token in tokens(s) {
+        if let Some(rest) = token.raw.strip_prefix(sigil)
             && !rest.is_empty()
         {
             out.push(rest.to_string());
@@ -174,16 +404,7 @@ fn collect_tokens(s: &str, sigil: char) -> Vec<String> {
 /// Find the value of `key:value` for a specific key. Returns the first hit;
 /// later duplicates are ignored.
 fn find_kv(s: &str, key: &str) -> Option<String> {
-    for tok in s.split_whitespace() {
-        if let Some((k, v)) = tok.split_once(':')
-            && is_valid_key(k)
-            && !v.is_empty()
-            && k == key
-        {
-            return Some(v.to_string());
-        }
-    }
-    None
+    kv_values(s, key).into_iter().next()
 }
 
 fn is_valid_key(k: &str) -> bool {
@@ -219,6 +440,63 @@ pub fn write_atomic(path: &Path, body: &str) -> std::io::Result<()> {
 }
 
 impl Task {
+    /// Ensure this task has a stable `uid:` token, preserving an existing one.
+    pub fn ensure_uid(&mut self) -> Result<String, UidError> {
+        if let Some(uid) = &self.uid {
+            return if is_valid_uid(uid) {
+                Ok(uid.clone())
+            } else {
+                Err(UidError::Invalid)
+            };
+        }
+        let uid = generate_uid()?;
+        self.set_uid(&uid)?;
+        Ok(uid)
+    }
+
+    /// Set the stable UID, replacing any existing `uid:` token in place.
+    pub fn set_uid(&mut self, uid: &str) -> Result<bool, UidError> {
+        if !is_valid_uid(uid) {
+            return Err(UidError::Invalid);
+        }
+        if self.uid.as_deref() == Some(uid)
+            && tokens(&self.raw)
+                .into_iter()
+                .filter(|token| kv_token_is(token, "uid"))
+                .count()
+                == 1
+        {
+            return Ok(false);
+        }
+        let mut tokens = crate::todo::tokens(&self.raw)
+            .into_iter()
+            .map(|token| token.raw.to_string())
+            .collect::<Vec<_>>();
+        if let Some(position) = tokens
+            .iter()
+            .position(|token| kv_raw_token_is(token, "uid"))
+        {
+            tokens[position] = format!("uid:{uid}");
+            let mut seen = false;
+            tokens.retain(|token| {
+                if !kv_raw_token_is(token, "uid") {
+                    return true;
+                }
+                if seen {
+                    false
+                } else {
+                    seen = true;
+                    true
+                }
+            });
+        } else {
+            tokens.push(format!("uid:{uid}"));
+        }
+        self.replace_from_raw(&tokens.join(" "))
+            .map_err(UidError::Parse)?;
+        Ok(true)
+    }
+
     /// Duration in minutes for scheduling. Missing or malformed `l:` values
     /// fall back to 30 minutes so existing tasks get a predictable default.
     pub fn length_minutes(&self) -> u32 {
@@ -315,9 +593,9 @@ impl Task {
             return Ok(false);
         }
         let needle = format!("@{name}");
-        let new_raw = self
-            .raw
-            .split_whitespace()
+        let new_raw = tokens(&self.raw)
+            .into_iter()
+            .map(|token| token.raw)
             .filter(|tok| *tok != needle)
             .collect::<Vec<_>>()
             .join(" ");
@@ -444,6 +722,36 @@ pub fn is_valid_tag_name(name: &str) -> bool {
             .all(|c| !c.is_whitespace() && c != '+' && c != '@' && c != ':')
 }
 
+/// Stable task UIDs are intentionally conservative todo.txt token values.
+pub fn is_valid_uid(uid: &str) -> bool {
+    !uid.is_empty()
+        && uid.len() <= 128
+        && uid
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+}
+
+/// Generate a cryptographically random 128-bit lowercase-hex task UID.
+pub fn generate_uid() -> Result<String, UidError> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(UidError::Random)?;
+    let mut uid = String::with_capacity(32);
+    for byte in bytes {
+        let _ = write!(uid, "{byte:02x}");
+    }
+    Ok(uid)
+}
+
+fn kv_token_is(token: &TodoToken<'_>, key: &str) -> bool {
+    token.key_value.is_some_and(|metadata| metadata.key == key)
+}
+
+fn kv_raw_token_is(token: &str, key: &str) -> bool {
+    tokens(token)
+        .first()
+        .is_some_and(|token| token.raw.len() == token.range.end && kv_token_is(token, key))
+}
+
 pub fn body_after_priority(raw: &str) -> &str {
     let mut s = raw;
     if let Some(stripped) = strip_prefix_x(s) {
@@ -467,14 +775,16 @@ pub fn body_after_priority(raw: &str) -> &str {
 /// surviving words collapses to single spaces. Returns an owned `String`
 /// because we're filtering tokens, not slicing a prefix.
 pub fn body_only(raw: &str) -> String {
-    body_after_priority(raw)
-        .split_whitespace()
-        .filter(|tok| !is_meta_token(tok))
+    tokens(body_after_priority(raw))
+        .into_iter()
+        .filter(|token| !is_meta_token(token))
+        .map(|token| token.raw)
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn is_meta_token(tok: &str) -> bool {
+fn is_meta_token(token: &TodoToken<'_>) -> bool {
+    let tok = token.raw;
     if let Some(rest) = tok.strip_prefix('+')
         && !rest.is_empty()
     {
@@ -485,13 +795,7 @@ fn is_meta_token(tok: &str) -> bool {
     {
         return true;
     }
-    if let Some((k, v)) = tok.split_once(':')
-        && is_valid_key(k)
-        && !v.is_empty()
-    {
-        return true;
-    }
-    false
+    token.key_value.is_some()
 }
 
 #[cfg(test)]
@@ -509,6 +813,55 @@ mod tests {
     #[test]
     fn parse_line_simple_input_returns_ok() {
         assert!(parse_line("Hello").is_ok());
+    }
+
+    #[test]
+    fn quoted_metadata_is_one_token_and_decodes_escapes() {
+        let raw = r#"Task note:"projects/My \"Plan\".md" +work"#;
+        let parsed = parse_line(raw).unwrap();
+        assert_eq!(parsed.notes, vec![r#"projects/My "Plan".md"#]);
+        assert_eq!(parsed.projects, vec!["work"]);
+        assert_eq!(tokens(raw).len(), 3);
+        assert_eq!(body_only(raw), "Task");
+    }
+
+    #[test]
+    fn quoted_metadata_does_not_leak_embedded_tags() {
+        let parsed = parse_line(r#"Task note:"folder/+private @hidden.md" +public @desk"#).unwrap();
+        assert_eq!(parsed.projects, vec!["public"]);
+        assert_eq!(parsed.contexts, vec!["desk"]);
+        assert_eq!(parsed.notes, vec!["folder/+private @hidden.md"]);
+    }
+
+    #[test]
+    fn malformed_quotes_remain_plain_text() {
+        for raw in [
+            r#"Task note:"unterminated path"#,
+            r#"Task note:"closed"junk +work"#,
+            r#"Task note:"" +work"#,
+        ] {
+            let parsed = parse_line(raw).unwrap();
+            assert!(parsed.notes.is_empty(), "{raw}");
+            assert!(body_only(raw).contains("note:"), "{raw}");
+        }
+    }
+
+    #[test]
+    fn multiple_quoted_values_and_unicode_whitespace_parse() {
+        let raw = "Task\u{2003}note:\"one two.md\" note:three.md";
+        let parsed = parse_line(raw).unwrap();
+        assert_eq!(parsed.notes, vec!["one two.md", "three.md"]);
+    }
+
+    #[test]
+    fn uid_and_context_mutations_ignore_text_inside_quoted_metadata() {
+        let mut task = parse_line(r#"Task note:"uid:fake @desk.md" @desk uid:real"#).unwrap();
+        task.set_uid("new").unwrap();
+        assert!(task.raw.contains(r#"note:"uid:fake @desk.md""#));
+        assert_eq!(task.uid.as_deref(), Some("new"));
+        task.remove_context("desk").unwrap();
+        assert!(task.raw.contains(r#"note:"uid:fake @desk.md""#));
+        assert!(task.contexts.is_empty());
     }
 
     #[test]
@@ -604,6 +957,31 @@ mod tests {
         assert_eq!(parse_length_minutes("0h0m"), None);
         assert_eq!(parse_length_minutes("30"), None);
         assert_eq!(parse_length_minutes("1h15"), None);
+    }
+
+    #[test]
+    fn parses_and_assigns_stable_uid() {
+        let mut task = parse_line("Call dentist uid:abc-123 +health").unwrap();
+        assert_eq!(task.uid.as_deref(), Some("abc-123"));
+        assert!(!task.set_uid("abc-123").unwrap());
+        assert!(task.set_uid("replacement_2").unwrap());
+        assert_eq!(task.uid.as_deref(), Some("replacement_2"));
+        assert_eq!(task.raw.matches("uid:").count(), 1);
+        assert!(matches!(task.set_uid("two words"), Err(UidError::Invalid)));
+
+        let mut duplicate = parse_line("Call uid:same uid:stale").unwrap();
+        assert!(duplicate.set_uid("same").unwrap());
+        assert_eq!(duplicate.raw.matches("uid:").count(), 1);
+    }
+
+    #[test]
+    fn generated_uid_is_valid_and_ensure_preserves_it() {
+        let mut task = parse_line("Call dentist").unwrap();
+        let uid = task.ensure_uid().unwrap();
+        assert_eq!(uid.len(), 32);
+        assert!(is_valid_uid(&uid));
+        assert_eq!(task.ensure_uid().unwrap(), uid);
+        assert_eq!(task.raw.matches("uid:").count(), 1);
     }
 
     #[test]

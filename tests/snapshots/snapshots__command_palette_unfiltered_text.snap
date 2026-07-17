@@ -18,14 +18,14 @@ expression: buffer_to_text(&buf)
    Employees        │   delete task                                         dd │                    
    C-Suite          │   cycle priority                                       p │                    
    No Context       │   add project to current task                          + │                    
-                    │   add or remove context on current task                c │                    
- CONTEXTS           │   copy line to clipboard                              yy │                    
-   @errands         │   copy body to clipboard                              yb │ed                  
-   @home            │   undo                                                 u │                    
-   @laptop          │   cursor down                                      j / ↓ │                    
-   @phone           │   cursor up                                        k / ↑ │                    
-                    │   jump to first task                                  gg │                    
-                    │   jump to last task                                    G │                    
+                    │   AI organize projectless tasks                          │                    
+ CONTEXTS           │   AI refresh project portfolio                           │                    
+   @errands         │   open active project dashboard                    Enter │ed                  
+   @home            │   add or remove context on current task                c │                    
+   @laptop          │   copy line to clipboard                              yy │                    
+   @phone           │   copy body to clipboard                              yb │                    
+                    │   open task note                                       o │                    
+                    │   create or open task note                             O │                    
                     │  ↑↓ / Ctrl-N/P navigate · Enter run · Esc cancel         │                    
                     └──────────────────────────────────────────────────────────┘                    
                                                                                                     
@@ -33,4 +33,4 @@ expression: buffer_to_text(&buf)
                                                                                                     
                                                                                                     
                                                                                                     
- COMMAND   type to filter · Enter run · Esc cancel           18 open · 2026-05-06 · tuxedo 2026.6.3
+ COMMAND   type to filter · Enter run · Esc cancel           18 open · 2026-05-06 · tuxedo 2026.7.1
