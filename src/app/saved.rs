@@ -1,5 +1,5 @@
-//! Named saved searches: upsert + persistence. The `ff` recall picker lives
-//! in `picker.rs` alongside its project/context siblings.
+//! Named saved searches: upsert + persistence. The recall picker lives in
+//! `picker.rs` alongside the context picker.
 use super::App;
 use super::types::SavedFilter;
 use crate::config::Config;

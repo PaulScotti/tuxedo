@@ -6,21 +6,17 @@
 //! drift does not require a fresh publish. Publishing is a normal git
 //! commit/push against the configured website repository.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{Duration, NaiveDate};
 use ratatui::style::Color;
 
-use crate::app::{ContextGroup, Filter, Sort};
+use crate::app::{ContextGroup, Filter};
 use crate::core::filter::{self, ListDueBucket};
-use crate::project_plan::{
-    ProjectCatalog, ProposalState, PublicProjectCatalog, PublicProjectNode, PublicProjectPlan,
-};
 use crate::theme::{self, Theme};
 use crate::todo::{self, Task};
 
@@ -28,6 +24,7 @@ const DEFAULT_SITE_REPO: &str = "/Users/pscotti/Documents/GitHub/paulscotti.gith
 const TASKS_DIR: &str = "tasks";
 const SYNC_ID_FILE: &str = ".tuxedo-sync-id";
 const PRIVATE_CONTEXT: &str = "Personal";
+const PAUL_CONTEXT: &str = "Paul";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiteSyncReport {
@@ -67,32 +64,34 @@ struct ContextPage {
 enum PageScope {
     Context(String),
     ContextGroup(ContextGroup),
-    Project(String),
-}
-
-#[derive(Debug, Clone)]
-struct ProjectPage {
-    plan: PublicProjectPlan,
-    slug: String,
-    count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct VisibleRow {
     idx: usize,
     bucket: ListDueBucket,
+    /// Depth after hidden/non-matching ancestors have been removed.
+    depth: usize,
+    /// Index of the first visible row in this intact tree block.
+    tree_root: usize,
+    /// Task whose urgency controls the block's due bucket and ordering.
+    tree_anchor: usize,
+    /// Stable file-order tiebreaker for client-side midnight regrouping.
+    tree_order: usize,
+}
+
+#[derive(Debug)]
+struct VisibleTree {
+    root: usize,
+    anchor: usize,
+    bucket: ListDueBucket,
+    order: usize,
+    rows: Vec<(usize, usize)>,
 }
 
 pub fn sync(tasks: &[Task], today: &str, source_path: &Path) -> Result<SiteSyncReport> {
     let repo = site_repo_path();
-    let catalog = ProjectCatalog::load_or_default(source_path, tasks).with_context(|| {
-        format!(
-            "loading {}",
-            crate::project_plan::path_for(source_path).display()
-        )
-    })?;
-    let generated =
-        generate_site_with_projects(tasks, today, source_path, &catalog.public_projection());
+    let generated = generate_site(tasks, today, source_path);
     let branch = git_branch(&repo)?;
     let mut report = SiteSyncReport {
         repo: repo.clone(),
@@ -211,23 +210,12 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
     ))
 }
 
-#[cfg(test)]
 fn generate_site(tasks: &[Task], today: &str, source_path: &Path) -> GeneratedSite {
-    generate_site_with_projects(tasks, today, source_path, &PublicProjectCatalog::default())
-}
-
-fn generate_site_with_projects(
-    tasks: &[Task],
-    today: &str,
-    source_path: &Path,
-    public: &PublicProjectCatalog,
-) -> GeneratedSite {
     let pages = context_pages(tasks, today);
-    let projects = project_pages(tasks, today, public);
     let all = visible_rows(tasks, today, None);
     let style = stylesheet(&theme::MUTED);
     let script = site_script();
-    let version = site_version(tasks, source_path, &style, script, &projects);
+    let version = site_version(tasks, source_path, &style, script);
     let generated_at = format!("v {}", &version[..12]);
     let root_style_href = format!("style.css?v={version}");
     let child_style_href = format!("../style.css?v={version}");
@@ -252,12 +240,9 @@ fn generate_site_with_projects(
             home_href: &root_home_href,
             contexts: &pages,
             context_prefix: "",
-            projects: &projects,
-            project_prefix: "projects/",
-            active_project: None,
-            project: None,
             tasks,
             rows: &all,
+            personal_rows: None,
             today,
             source_path,
             generated_at: &generated_at,
@@ -266,6 +251,12 @@ fn generate_site_with_projects(
     });
     for page in &pages {
         let rows = visible_rows(tasks, today, Some(&page.scope));
+        let personal_rows = match &page.scope {
+            PageScope::Context(name) if name.eq_ignore_ascii_case(PAUL_CONTEXT) => {
+                Some(paul_personal_rows(tasks, today))
+            }
+            _ => None,
+        };
         let heading = page_heading(page);
         let title = format!("{heading} Tasks");
         files.push(GeneratedFile {
@@ -278,43 +269,9 @@ fn generate_site_with_projects(
                 home_href: &child_home_href,
                 contexts: &pages,
                 context_prefix: "../",
-                projects: &projects,
-                project_prefix: "../projects/",
-                active_project: None,
-                project: None,
                 tasks,
                 rows: &rows,
-                today,
-                source_path,
-                generated_at: &generated_at,
-                script,
-            }),
-        });
-    }
-    for project in &projects {
-        let rows = visible_rows(
-            tasks,
-            today,
-            Some(&PageScope::Project(project.plan.name.clone())),
-        );
-        let heading = format!("+{}", project.plan.name);
-        let title = format!("{} Project", project.plan.name);
-        files.push(GeneratedFile {
-            rel_path: PathBuf::from(format!("{TASKS_DIR}/projects/{}/index.html", project.slug)),
-            body: render_page(PageProps {
-                title: &title,
-                heading: &heading,
-                active_slug: None,
-                style_href: &format!("../../style.css?v={version}"),
-                home_href: &format!("../..?v={version}"),
-                contexts: &pages,
-                context_prefix: "../../",
-                projects: &projects,
-                project_prefix: "../",
-                active_project: Some(&project.plan.id),
-                project: Some(&project.plan),
-                tasks,
-                rows: &rows,
+                personal_rows: personal_rows.as_deref(),
                 today,
                 source_path,
                 generated_at: &generated_at,
@@ -332,28 +289,6 @@ fn generate_site_with_projects(
         sync_id: version,
         files,
     }
-}
-
-fn project_pages(tasks: &[Task], today: &str, public: &PublicProjectCatalog) -> Vec<ProjectPage> {
-    let mut used = HashSet::new();
-    public
-        .projects
-        .iter()
-        .map(|plan| {
-            let base = slugify(if plan.id.is_empty() {
-                &plan.name
-            } else {
-                &plan.id
-            });
-            let slug = unique_slug(&base, &mut used);
-            let scope = PageScope::Project(plan.name.clone());
-            ProjectPage {
-                plan: plan.clone(),
-                slug,
-                count: visible_rows(tasks, today, Some(&scope)).len(),
-            }
-        })
-        .collect()
 }
 
 fn context_pages(tasks: &[Task], today: &str) -> Vec<ContextPage> {
@@ -408,89 +343,246 @@ fn visible_rows(tasks: &[Task], today: &str, scope: Option<&PageScope>) -> Vec<V
     match scope {
         Some(PageScope::Context(name)) => filter.context = Some(name.clone()),
         Some(PageScope::ContextGroup(group)) => filter.context_group = Some(*group),
-        Some(PageScope::Project(name)) => filter.project = Some(name.clone()),
         None => {}
     }
-    let mut idxs: Vec<usize> = (0..tasks.len())
+    visible_rows_with_filter(tasks, today, &filter, |task| !task_is_private(task))
+}
+
+fn paul_personal_rows(tasks: &[Task], today: &str) -> Vec<VisibleRow> {
+    visible_rows_with_filter(tasks, today, &Filter::default(), |task| {
+        task_has_context(task, PAUL_CONTEXT) || task_is_private(task)
+    })
+}
+
+fn visible_rows_with_filter(
+    tasks: &[Task],
+    today: &str,
+    filter: &Filter,
+    include: impl Fn(&Task) -> bool,
+) -> Vec<VisibleRow> {
+    let primary: Vec<usize> = (0..tasks.len())
         .filter(|&i| {
-            !task_is_private(&tasks[i])
-                && filter::list_predicate(&tasks[i], true, false, today, &filter, None)
+            !tasks[i].done
+                && include(&tasks[i])
+                && filter::list_predicate(&tasks[i], false, false, today, filter, None)
         })
         .collect();
-    filter::sort_by_prefs(&mut idxs, tasks, Sort::Due, today);
-    let mut rows: Vec<VisibleRow> = idxs
-        .into_iter()
-        .map(|idx| VisibleRow {
-            idx,
-            bucket: filter::due_bucket(&tasks[idx], today),
-        })
-        .collect();
-    let mut done_idxs: Vec<usize> = (0..tasks.len())
+    let done: Vec<usize> = (0..tasks.len())
         .filter(|&i| {
-            !task_is_private(&tasks[i])
-                && filter::done_bucket_predicate(&tasks[i], true, false, today, &filter, None)
+            include(&tasks[i])
+                && filter::done_bucket_predicate(&tasks[i], true, false, today, filter, None)
         })
         .collect();
-    done_idxs.sort_by(|&a, &b| {
-        tasks[b]
-            .done_date
-            .as_deref()
-            .unwrap_or("")
-            .cmp(tasks[a].done_date.as_deref().unwrap_or(""))
-            .then_with(|| a.cmp(&b))
-    });
-    rows.extend(done_idxs.into_iter().map(|idx| VisibleRow {
-        idx,
-        bucket: ListDueBucket::Done,
-    }));
+
+    let mut rows = flatten_trees(build_visible_trees(tasks, &primary, today, false));
+    rows.extend(flatten_trees(build_visible_trees(
+        tasks, &done, today, true,
+    )));
     rows
 }
 
-fn site_version(
+/// Build a visible forest without ever exposing a filtered ancestor. Each
+/// surviving task attaches to its nearest surviving ancestor; when none
+/// remains it becomes a root. This both closes indentation gaps on context
+/// pages and prevents a private parent from leaking structural information.
+fn build_visible_trees(
     tasks: &[Task],
-    source_path: &Path,
-    style: &str,
-    script: &str,
-    projects: &[ProjectPage],
-) -> String {
+    selected: &[usize],
+    today: &str,
+    done_section: bool,
+) -> Vec<VisibleTree> {
+    let parents = task_parents(tasks);
+    let selected = selected.iter().copied().collect::<HashSet<_>>();
+    let mut roots = vec![None; tasks.len()];
+    let mut depths = vec![0usize; tasks.len()];
+    let mut visible_parents = vec![None; tasks.len()];
+    let mut trees = Vec::<VisibleTree>::new();
+    let mut tree_by_root = HashMap::<usize, usize>::new();
+
+    for idx in 0..tasks.len() {
+        if !selected.contains(&idx) {
+            continue;
+        }
+        let mut visible_parent = parents[idx];
+        while visible_parent.is_some_and(|parent| !selected.contains(&parent)) {
+            visible_parent = visible_parent.and_then(|parent| parents[parent]);
+        }
+        let (root, depth) = match visible_parent {
+            Some(parent) => (
+                roots[parent].expect("selected ancestor already visited"),
+                depths[parent] + 1,
+            ),
+            None => (idx, 0),
+        };
+        roots[idx] = Some(root);
+        depths[idx] = depth;
+        visible_parents[idx] = visible_parent;
+        let tree_idx = *tree_by_root.entry(root).or_insert_with(|| {
+            let tree_idx = trees.len();
+            trees.push(VisibleTree {
+                root,
+                anchor: root,
+                bucket: ListDueBucket::NoDue,
+                order: root,
+                rows: Vec::new(),
+            });
+            tree_idx
+        });
+        trees[tree_idx].rows.push((idx, depth));
+    }
+
+    for tree in &mut trees {
+        if done_section {
+            tree.anchor = tree.root;
+            tree.bucket = ListDueBucket::Done;
+        } else {
+            tree.anchor = urgent_tree_anchor(tasks, tree, today);
+            tree.bucket = filter::due_bucket(&tasks[tree.anchor], today);
+            sort_sibling_subtrees_by_urgency(tasks, tree, &visible_parents, &depths, today);
+        }
+    }
+
+    if done_section {
+        trees.sort_by(|a, b| {
+            tasks[b.root]
+                .done_date
+                .as_deref()
+                .unwrap_or("")
+                .cmp(tasks[a.root].done_date.as_deref().unwrap_or(""))
+                .then_with(|| a.order.cmp(&b.order))
+        });
+    } else {
+        trees.sort_by(|a, b| {
+            task_urgency_cmp(tasks, a.anchor, b.anchor, today).then_with(|| a.order.cmp(&b.order))
+        });
+    }
+    trees
+}
+
+/// Order each set of sibling branches by the most urgent incomplete task
+/// anywhere in that branch. The output remains depth-first, so parents always
+/// precede their descendants and a grandchild can never become detached.
+fn sort_sibling_subtrees_by_urgency(
+    tasks: &[Task],
+    tree: &mut VisibleTree,
+    visible_parents: &[Option<usize>],
+    depths: &[usize],
+    today: &str,
+) {
+    let mut children = vec![Vec::<usize>::new(); tasks.len()];
+    let mut subtree_anchor = vec![None; tasks.len()];
+    for &(idx, _) in &tree.rows {
+        if !tasks[idx].done {
+            subtree_anchor[idx] = Some(idx);
+        }
+        if let Some(parent) = visible_parents[idx] {
+            children[parent].push(idx);
+        }
+    }
+
+    for &(idx, _) in tree.rows.iter().rev() {
+        let Some(candidate) = subtree_anchor[idx] else {
+            continue;
+        };
+        let Some(parent) = visible_parents[idx] else {
+            continue;
+        };
+        subtree_anchor[parent] = Some(match subtree_anchor[parent] {
+            Some(current) if task_urgency_cmp(tasks, current, candidate, today).is_le() => current,
+            _ => candidate,
+        });
+    }
+
+    for &(idx, _) in &tree.rows {
+        children[idx].sort_by(|left, right| {
+            let left_anchor = subtree_anchor[*left].unwrap_or(*left);
+            let right_anchor = subtree_anchor[*right].unwrap_or(*right);
+            task_urgency_cmp(tasks, left_anchor, right_anchor, today).then_with(|| left.cmp(right))
+        });
+    }
+
+    let mut ordered = Vec::with_capacity(tree.rows.len());
+    let mut pending = vec![tree.root];
+    while let Some(idx) = pending.pop() {
+        ordered.push((idx, depths[idx]));
+        pending.extend(children[idx].iter().rev().copied());
+    }
+    tree.rows = ordered;
+}
+
+fn task_parents(tasks: &[Task]) -> Vec<Option<usize>> {
+    let mut parents = vec![None; tasks.len()];
+    let mut stack = Vec::<usize>::new();
+    for (idx, task) in tasks.iter().enumerate() {
+        while stack
+            .last()
+            .is_some_and(|parent| tasks[*parent].depth >= task.depth)
+        {
+            stack.pop();
+        }
+        if task.depth > 0 {
+            parents[idx] = stack.last().copied();
+        }
+        stack.push(idx);
+    }
+    parents
+}
+
+/// The whole tree follows its most urgent visible incomplete member, using the
+/// same bucket/priority/due/file-order comparison as the flat due-sorted list.
+/// A fully completed tree falls back to its visible root.
+fn urgent_tree_anchor(tasks: &[Task], tree: &VisibleTree, today: &str) -> usize {
+    tree.rows
+        .iter()
+        .map(|(idx, _)| *idx)
+        .filter(|idx| !tasks[*idx].done)
+        .min_by(|left, right| task_urgency_cmp(tasks, *left, *right, today))
+        .unwrap_or(tree.root)
+}
+
+fn task_urgency_cmp(tasks: &[Task], left: usize, right: usize, today: &str) -> std::cmp::Ordering {
+    let left_task = &tasks[left];
+    let right_task = &tasks[right];
+    filter::due_bucket(left_task, today)
+        .cmp(&filter::due_bucket(right_task, today))
+        .then_with(|| {
+            filter::priority_sort_key(left_task.priority)
+                .cmp(&filter::priority_sort_key(right_task.priority))
+        })
+        .then_with(|| {
+            left_task
+                .due
+                .as_deref()
+                .unwrap_or("z")
+                .cmp(right_task.due.as_deref().unwrap_or("z"))
+        })
+        .then_with(|| left.cmp(&right))
+}
+
+fn flatten_trees(trees: Vec<VisibleTree>) -> Vec<VisibleRow> {
+    let mut rows = Vec::new();
+    for tree in trees {
+        rows.extend(tree.rows.into_iter().map(|(idx, depth)| VisibleRow {
+            idx,
+            bucket: tree.bucket,
+            depth,
+            tree_root: tree.root,
+            tree_anchor: tree.anchor,
+            tree_order: tree.order,
+        }));
+    }
+    rows
+}
+
+fn site_version(tasks: &[Task], source_path: &Path, style: &str, script: &str) -> String {
     let mut hash = StableHash::new();
-    hash.write_str("tuxedo-site-v4");
+    hash.write_str("tuxedo-site-v8-reading-context");
     hash.write_str(&display_path(source_path));
     hash.write_str(style);
     hash.write_str(script);
-    for task in tasks.iter().filter(|task| !task_is_private(task)) {
-        hash.write_str(&task.raw);
-    }
-    // Hash only fields that the public renderer consumes. Evidence records,
-    // source IDs, task UIDs, and private/unpublished plans never affect the
-    // public tree or its sync identity.
-    for page in projects {
-        let project = &page.plan;
-        hash.write_str(&project.id);
-        hash.write_str(&project.name);
-        hash.write_str(&project.goal);
-        hash.write_str(project.start.as_deref().unwrap_or(""));
-        hash.write_str(project.target.as_deref().unwrap_or(""));
-        hash.write_str(&format!("{:?}", project.status));
-        for lane in &project.lanes {
-            hash.write_str(&lane.id);
-            hash.write_str(&lane.name);
-        }
-        for node in project
-            .nodes
-            .iter()
-            .filter(|node| node.proposal_state == ProposalState::Accepted)
-        {
-            hash.write_str(&node.id);
-            hash.write_str(&node.title);
-            hash.write_str(node.lane_id.as_deref().unwrap_or(""));
-            hash.write_str(node.start.as_deref().unwrap_or(""));
-            hash.write_str(node.end.as_deref().unwrap_or(""));
-            hash.write_str(&format!("{:?}", node.status));
-            for dependency in &node.depends_on {
-                hash.write_str(dependency);
-            }
-        }
+    for task in tasks {
+        hash.write_str(&task.depth.to_string());
+        hash.write_str(&task.editable_raw());
     }
     hash.finish()
 }
@@ -520,9 +612,13 @@ impl StableHash {
 }
 
 fn task_is_private(task: &Task) -> bool {
+    task_has_context(task, PRIVATE_CONTEXT)
+}
+
+fn task_has_context(task: &Task, context: &str) -> bool {
     task.contexts
         .iter()
-        .any(|name| is_private_context_name(name))
+        .any(|name| name.eq_ignore_ascii_case(context))
 }
 
 fn is_private_context_name(name: &str) -> bool {
@@ -533,7 +629,6 @@ fn page_heading(page: &ContextPage) -> String {
     match &page.scope {
         PageScope::Context(_) => format!("@{}", page.name),
         PageScope::ContextGroup(_) => page.name.clone(),
-        PageScope::Project(_) => format!("+{}", page.name),
     }
 }
 
@@ -545,12 +640,9 @@ struct PageProps<'a> {
     home_href: &'a str,
     contexts: &'a [ContextPage],
     context_prefix: &'a str,
-    projects: &'a [ProjectPage],
-    project_prefix: &'a str,
-    active_project: Option<&'a str>,
-    project: Option<&'a PublicProjectPlan>,
     tasks: &'a [Task],
     rows: &'a [VisibleRow],
+    personal_rows: Option<&'a [VisibleRow]>,
     today: &'a str,
     source_path: &'a Path,
     generated_at: &'a str,
@@ -560,17 +652,30 @@ struct PageProps<'a> {
 fn render_page(props: PageProps<'_>) -> String {
     let theme = &theme::MUTED;
     let mut out = String::new();
+    let personal_reveal = props.personal_rows.is_some();
     let escaped_title = escape_html(props.title);
     let escaped_heading = escape_html(props.heading);
     let escaped_generated = escape_html(props.generated_at);
     let escaped_source = escape_html(&display_path(props.source_path));
+    let robots = if personal_reveal {
+        "\n  <meta name=\"robots\" content=\"noindex,nofollow\">"
+    } else {
+        ""
+    };
+    let version = if personal_reveal {
+        format!(
+            "<button class=\"version-toggle\" type=\"button\" aria-label=\"Site version\" aria-pressed=\"false\" data-personal-toggle>{escaped_generated}</button>"
+        )
+    } else {
+        format!("<time>{escaped_generated}</time>")
+    };
     let _ = write!(
         out,
         r#"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1">{robots}
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
@@ -582,22 +687,16 @@ fn render_page(props: PageProps<'_>) -> String {
   <header class="topbar">
     <a class="mark" href="{home}">▶▮◀</a>
     <div>
-      <h1>{escaped_heading}</h1>
+      <h1 data-page-heading>{escaped_heading}</h1>
       <p><span data-visible-count>{count}</span> visible tasks · due sorted · {escaped_source}</p>
     </div>
-    <time>{escaped_generated}</time>
+    {version}
   </header>
-  <p class="note">Quick note: (A) represents top priority tasks.</p>
+  <p class="note" data-page-note>Quick note: (A) represents top priority tasks.</p>
 "#,
         style = escape_attr(props.style_href),
         home = escape_attr(props.home_href),
         count = props.rows.len()
-    );
-    render_project_nav(
-        &mut out,
-        props.projects,
-        props.active_project,
-        props.project_prefix,
     );
     render_context_nav(
         &mut out,
@@ -606,10 +705,26 @@ fn render_page(props: PageProps<'_>) -> String {
         props.home_href,
         props.context_prefix,
     );
-    if let Some(project) = props.project {
-        render_project_overview(&mut out, project, props.today);
+    render_task_list(
+        &mut out,
+        props.tasks,
+        props.rows,
+        props.today,
+        theme,
+        "public",
+        false,
+    );
+    if let Some(personal_rows) = props.personal_rows {
+        render_task_list(
+            &mut out,
+            props.tasks,
+            personal_rows,
+            props.today,
+            theme,
+            "personal",
+            true,
+        );
     }
-    render_task_list(&mut out, props.tasks, props.rows, props.today, theme);
     let _ = write!(out, "  <script>\n{}\n  </script>\n", props.script);
     out.push_str("</main>\n</body>\n</html>\n");
     out
@@ -643,7 +758,6 @@ fn render_context_nav(
         let label = match &context.scope {
             PageScope::Context(_) => format!("@{}", context.name),
             PageScope::ContextGroup(_) => context.name.clone(),
-            PageScope::Project(_) => format!("+{}", context.name),
         };
         let _ = writeln!(
             out,
@@ -656,224 +770,25 @@ fn render_context_nav(
     out.push_str("  </nav>\n");
 }
 
-fn render_project_nav(
-    out: &mut String,
-    projects: &[ProjectPage],
-    active_project: Option<&str>,
-    project_prefix: &str,
-) {
-    if projects.is_empty() {
-        return;
-    }
-    out.push_str("  <nav class=\"projects\" aria-label=\"Projects\">\n");
-    out.push_str("    <span class=\"nav-label\">PROJECTS</span>\n");
-    for project in projects {
-        let class = if active_project == Some(project.plan.id.as_str()) {
-            "project-link active"
-        } else {
-            "project-link"
-        };
-        let _ = writeln!(
-            out,
-            "    <a class=\"{class}\" href=\"{}{}\"><span>+{}</span><b>{}</b></a>",
-            escape_attr(project_prefix),
-            escape_attr(&format!("{}/", project.slug)),
-            escape_html(&project.plan.name),
-            project.count,
-        );
-    }
-    out.push_str("  </nav>\n");
-}
-
-fn render_project_overview(out: &mut String, project: &PublicProjectPlan, today: &str) {
-    let status = format!("{:?}", project.status).to_ascii_uppercase();
-    let goal = if project.goal.trim().is_empty() {
-        "Goal not yet written."
-    } else {
-        project.goal.trim()
-    };
-    let start = project.start.as_deref().unwrap_or("not set");
-    let target = project.target.as_deref().unwrap_or("not set");
-    let _ = writeln!(
-        out,
-        r#"  <section class="project-overview" aria-labelledby="big-picture-heading">
-    <div class="project-state"><span>{}</span><span>PUBLIC PLAN</span></div>
-    <p class="project-eyebrow" id="big-picture-heading">BIG PICTURE</p>
-    <p class="project-goal">{}</p>
-    <div class="project-horizon"><span>START <b>{}</b></span><span>TARGET <b>{}</b></span></div>"#,
-        escape_html(&status),
-        escape_html(goal),
-        escape_html(start),
-        escape_html(target),
-    );
-    render_public_timeline(out, project, today);
-    out.push_str("  </section>\n");
-}
-
-fn render_public_timeline(out: &mut String, project: &PublicProjectPlan, today: &str) {
-    let nodes = project
-        .nodes
-        .iter()
-        .filter(|node| node.proposal_state == ProposalState::Accepted)
-        .collect::<Vec<_>>();
-    let (start, end) = public_timeline_bounds(project, &nodes, today);
-    let total_days = (end - start).num_days().max(1) as f64;
-    let mut lanes = project
-        .lanes
-        .iter()
-        .map(|lane| (lane.id.as_str(), lane.name.as_str()))
-        .collect::<Vec<_>>();
-    if lanes.is_empty()
-        || nodes.iter().any(|node| {
-            node.lane_id
-                .as_deref()
-                .is_none_or(|id| !lanes.iter().any(|lane| lane.0 == id))
-        })
-    {
-        lanes.push(("__plan", "Plan"));
-    }
-    let height = 44 + lanes.len().max(1) * 74;
-    let _ = writeln!(
-        out,
-        "    <div class=\"public-timeline-heading\"><div><span>PROJECTED PATH</span><h2>Timeline</h2></div><p><i></i>dotted lines show dependencies</p></div>"
-    );
-    let _ = writeln!(
-        out,
-        "    <div class=\"public-timeline-scroll\" tabindex=\"0\" aria-label=\"Scrollable project timeline\"><div class=\"public-timeline\" data-start=\"{}\" data-end=\"{}\" style=\"height:{height}px\">",
-        start.format("%Y-%m-%d"),
-        end.format("%Y-%m-%d"),
-    );
-    out.push_str("      <div class=\"public-timeline-axis\">\n");
-    let tick_every = if total_days > 140.0 {
-        28
-    } else if total_days > 70.0 {
-        14
-    } else {
-        7
-    };
-    let mut tick = start;
-    while tick <= end {
-        let left = (tick - start).num_days() as f64 / total_days;
-        let _ = writeln!(
-            out,
-            "        <span style=\"--tick-left:{left:.5}\">{}</span>",
-            tick.format("%b %-d")
-        );
-        tick += Duration::days(tick_every);
-    }
-    out.push_str(
-        "      </div>\n      <svg class=\"public-timeline-edges\" aria-hidden=\"true\"></svg>\n",
-    );
-    for (lane_index, (lane_id, lane_name)) in lanes.iter().enumerate() {
-        let top = 44 + lane_index * 74;
-        let _ = writeln!(
-            out,
-            "      <div class=\"public-timeline-lane\" style=\"top:{top}px\"><span>{}</span></div>",
-            escape_html(lane_name)
-        );
-        for node in nodes.iter().filter(|node| {
-            node.lane_id
-                .as_deref()
-                .map(|id| id == *lane_id)
-                .unwrap_or(*lane_id == "__plan")
-                || (*lane_id == "__plan"
-                    && node
-                        .lane_id
-                        .as_deref()
-                        .is_some_and(|id| !lanes.iter().any(|lane| lane.0 == id)))
-        }) {
-            render_public_node(out, node, start, total_days, top);
-        }
-    }
-    if nodes.is_empty() {
-        out.push_str("      <p class=\"public-timeline-empty\">No approved sub-tasks yet.</p>\n");
-    }
-    out.push_str("    </div></div>\n");
-}
-
-fn render_public_node(
-    out: &mut String,
-    node: &PublicProjectNode,
-    timeline_start: NaiveDate,
-    total_days: f64,
-    lane_top: usize,
-) {
-    let start = parse_site_date(node.start.as_deref()).unwrap_or(timeline_start);
-    let end = parse_site_date(node.end.as_deref()).unwrap_or(start);
-    let left = (start - timeline_start).num_days().max(0) as f64 / total_days;
-    let span = ((end - start).num_days() + 1).max(1) as f64 / total_days;
-    let date = node
-        .start
-        .as_deref()
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "date not set".to_string());
-    let dependencies = node
-        .depends_on
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let status = format!("{:?}", node.status).to_ascii_lowercase();
-    let top = lane_top + 18;
-    let _ = writeln!(
-        out,
-        "      <article class=\"public-timeline-node\" data-node-id=\"{}\" data-depends=\"{}\" data-status=\"{}\" style=\"--node-left:{left:.5};--node-span:{span:.5};top:{top}px\"><strong>{}</strong><small>{}</small></article>",
-        escape_attr(&node.id),
-        escape_attr(&dependencies),
-        escape_attr(&status),
-        escape_html(&node.title),
-        escape_html(&date),
-    );
-}
-
-fn public_timeline_bounds(
-    project: &PublicProjectPlan,
-    nodes: &[&PublicProjectNode],
-    today: &str,
-) -> (NaiveDate, NaiveDate) {
-    let fallback = parse_site_date(Some(today)).unwrap_or(NaiveDate::MIN);
-    let mut dates = Vec::new();
-    for value in [project.start.as_deref(), project.target.as_deref()] {
-        if let Some(date) = parse_site_date(value) {
-            dates.push(date);
-        }
-    }
-    for node in nodes {
-        for value in [node.start.as_deref(), node.end.as_deref()] {
-            if let Some(date) = parse_site_date(value) {
-                dates.push(date);
-            }
-        }
-    }
-    let mut start = dates.iter().copied().min().unwrap_or(fallback);
-    let mut end = dates
-        .iter()
-        .copied()
-        .max()
-        .unwrap_or_else(|| fallback + Duration::days(35));
-    start -= Duration::days(7);
-    end += Duration::days(10);
-    if end - start < Duration::days(35) {
-        end = start + Duration::days(35);
-    }
-    (start, end)
-}
-
-fn parse_site_date(value: Option<&str>) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(value?, "%Y-%m-%d").ok()
-}
-
 fn render_task_list(
     out: &mut String,
     tasks: &[Task],
     rows: &[VisibleRow],
     today: &str,
     theme: &Theme,
+    view: &str,
+    hidden: bool,
 ) {
+    let hidden_attrs = if hidden {
+        " hidden aria-hidden=\"true\""
+    } else {
+        ""
+    };
     let _ = writeln!(
         out,
-        "  <section class=\"task-list\" aria-label=\"Tasks\" data-generated-today=\"{}\">",
-        escape_attr(today)
+        "  <section class=\"task-list\" aria-label=\"Tasks\" data-task-view=\"{}\" data-generated-today=\"{}\"{hidden_attrs}>",
+        escape_attr(view),
+        escape_attr(today),
     );
     if rows.is_empty() {
         out.push_str("    <p class=\"empty\">no visible tasks</p>\n");
@@ -882,17 +797,54 @@ fn render_task_list(
     }
 
     let mut last_bucket = None;
+    let mut open_tree = None;
     for (display_idx, row) in rows.iter().enumerate() {
         let Some(task) = tasks.get(row.idx) else {
             continue;
         };
-        if last_bucket != Some(row.bucket) {
-            render_bucket_header(out, row.bucket, bucket_count(rows, row.bucket), theme);
-            last_bucket = Some(row.bucket);
+        let tree = (row.tree_root, row.bucket);
+        if open_tree != Some(tree) {
+            if open_tree.is_some() {
+                out.push_str("    </div>\n");
+            }
+            if last_bucket != Some(row.bucket) {
+                render_bucket_header(out, row.bucket, bucket_count(rows, row.bucket), theme);
+                last_bucket = Some(row.bucket);
+            }
+            render_tree_start(out, tasks, *row);
+            open_tree = Some(tree);
         }
         render_task_row(out, task, *row, display_idx, today, theme);
     }
+    if open_tree.is_some() {
+        out.push_str("    </div>\n");
+    }
     out.push_str("  </section>\n");
+}
+
+fn render_tree_start(out: &mut String, tasks: &[Task], row: VisibleRow) {
+    let Some(anchor) = tasks.get(row.tree_anchor) else {
+        return;
+    };
+    let row_kind = if row.bucket == ListDueBucket::Done {
+        "done"
+    } else {
+        "primary"
+    };
+    let done = if anchor.done { "1" } else { "0" };
+    let due = anchor.due.as_deref().unwrap_or("");
+    let done_date = anchor.done_date.as_deref().unwrap_or("");
+    let priority = anchor.priority.map(|c| c.to_string()).unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "    <div class=\"task-tree\" role=\"group\" data-tree-root=\"{}\" data-row-kind=\"{row_kind}\" data-bucket=\"{}\" data-due=\"{}\" data-done=\"{done}\" data-done-date=\"{}\" data-priority=\"{}\" data-order=\"{}\">",
+        row.tree_root,
+        bucket_id(row.bucket),
+        escape_attr(due),
+        escape_attr(done_date),
+        escape_attr(&priority),
+        row.tree_order,
+    );
 }
 
 fn render_bucket_header(out: &mut String, bucket: ListDueBucket, count: usize, theme: &Theme) {
@@ -925,13 +877,17 @@ fn render_task_row(
     let due = task.due.as_deref().unwrap_or("");
     let done_date = task.done_date.as_deref().unwrap_or("");
     let priority = task.priority.map(|c| c.to_string()).unwrap_or_default();
+    let subtask_class = if row.depth > 0 { " subtask" } else { "" };
     let _ = write!(
         out,
-        "    <article class=\"task-row{done_class}\" data-row-kind=\"{row_kind}\" data-bucket=\"{}\" data-due=\"{}\" data-done=\"{done}\" data-done-date=\"{}\" data-priority=\"{}\" data-order=\"{display_idx}\"><span class=\"line-no\">{:>3}</span><span class=\"status\">{}</span>",
+        "      <article class=\"task-row{done_class}{subtask_class}\" role=\"treeitem\" aria-level=\"{}\" data-depth=\"{}\" data-row-kind=\"{row_kind}\" data-bucket=\"{}\" data-due=\"{}\" data-done=\"{done}\" data-done-date=\"{}\" data-priority=\"{}\" data-order=\"{}\"><span class=\"line-no\">{:>3}</span><span class=\"status\">{}</span>",
+        row.depth + 1,
+        row.depth,
         bucket_id(row.bucket),
         escape_attr(due),
         escape_attr(done_date),
         escape_attr(&priority),
+        row.idx,
         display_idx + 1,
         glyph
     );
@@ -948,8 +904,21 @@ fn render_task_row(
         out.push_str("<span class=\"priority empty\"></span>");
     }
     out.push_str("<span class=\"body\">");
+    render_tree_prefix(out, row.depth);
     render_body(out, task, today);
     out.push_str("</span></article>\n");
+}
+
+fn render_tree_prefix(out: &mut String, depth: usize) {
+    if depth == 0 {
+        return;
+    }
+    out.push_str("<span class=\"tree-prefix\" aria-hidden=\"true\">");
+    for _ in 1..depth {
+        out.push_str("│  ");
+    }
+    out.push_str("└─ ");
+    out.push_str("</span>");
 }
 
 fn render_body(out: &mut String, task: &Task, today: &str) {
@@ -957,11 +926,12 @@ fn render_body(out: &mut String, task: &Task, today: &str) {
     let mut first = true;
     for parsed in todo::tokens(body) {
         let token = parsed.raw;
-        // Stable IDs are an internal join key for local integrations and the
-        // project sidecar; they add no value to the public task page.
-        if parsed
-            .key_value
-            .is_some_and(|metadata| metadata.key.eq_ignore_ascii_case("uid"))
+        // Stable IDs and local modification bookkeeping add no value to the
+        // public task page.
+        if todo::is_internal_metadata_token(&parsed)
+            || parsed
+                .key_value
+                .is_some_and(|metadata| metadata.key.eq_ignore_ascii_case("uid"))
         {
             continue;
         }
@@ -979,9 +949,6 @@ fn render_body(out: &mut String, task: &Task, today: &str) {
 }
 
 fn token_class(token: &str, task: &Task, today: &str) -> &'static str {
-    if token.starts_with('+') {
-        return "project";
-    }
     if token.starts_with('@') {
         return "context-token";
     }
@@ -1026,6 +993,7 @@ fn bucket_id(bucket: ListDueBucket) -> &'static str {
     match bucket {
         ListDueBucket::Overdue => "overdue",
         ListDueBucket::Today => "today",
+        ListDueBucket::Tomorrow => "tomorrow",
         ListDueBucket::ThisWeek => "this-week",
         ListDueBucket::NextWeek => "next-week",
         ListDueBucket::Later => "later",
@@ -1040,6 +1008,7 @@ fn due_bucket_color(theme: &Theme, bucket: ListDueBucket) -> Color {
     match bucket {
         ListDueBucket::Overdue => theme.overdue,
         ListDueBucket::Today => theme.today,
+        ListDueBucket::Tomorrow => theme.due,
         ListDueBucket::ThisWeek | ListDueBucket::NextWeek | ListDueBucket::Later => theme.accent,
         ListDueBucket::NoDue | ListDueBucket::Pending | ListDueBucket::Waiting => theme.dim,
         ListDueBucket::Done => theme.done,
@@ -1127,6 +1096,7 @@ fn site_script() -> &'static str {
     var buckets = [
         { id: "overdue", label: "OVERDUE", color: "var(--overdue)" },
         { id: "today", label: "TODAY", color: "var(--today)" },
+        { id: "tomorrow", label: "TOMORROW", color: "var(--due)" },
         { id: "this-week", label: "THIS WEEK", color: "var(--accent)" },
         { id: "next-week", label: "NEXT WEEK", color: "var(--accent)" },
         { id: "later", label: "LATER", color: "var(--accent)" },
@@ -1135,8 +1105,6 @@ fn site_script() -> &'static str {
         { id: "waiting", label: "WAITING", color: "var(--dim)" },
         { id: "done", label: "DONE", color: "var(--done)" }
     ];
-    var cachedRows = null;
-
     function pad2(n) {
         return String(n).padStart(2, "0");
     }
@@ -1173,10 +1141,11 @@ fn site_script() -> &'static str {
     function weekCutoffs(today) {
         var date = parseIsoDate(today);
         if (!date) {
-            return { thisWeek: today, nextWeek: today };
+            return { tomorrow: today, thisWeek: today, nextWeek: today };
         }
         var daysUntilSaturday = 6 - date.getDay();
         return {
+            tomorrow: isoFromDate(addDays(date, 1)),
             thisWeek: isoFromDate(addDays(date, daysUntilSaturday)),
             nextWeek: isoFromDate(addDays(date, daysUntilSaturday + 7))
         };
@@ -1211,18 +1180,18 @@ fn site_script() -> &'static str {
         return value ? 200 : 1000;
     }
 
-    function bucketForRow(row, today, cutoffs) {
-        var due = row.dataset.due || "";
-        if (row.dataset.rowKind === "done") {
-            return doneIsRecent(row, today) ? "done" : "";
+    function bucketForTree(tree, today, cutoffs) {
+        var due = tree.dataset.due || "";
+        if (tree.dataset.rowKind === "done") {
+            return doneIsRecent(tree, today) ? "done" : "";
         }
-        if (row.dataset.done === "1") {
-            return doneIsRecent(row, today) && due === today ? "today" : "";
+        if (tree.dataset.done === "1") {
+            return doneIsRecent(tree, today) && due === today ? "today" : "";
         }
-        if (row.dataset.priority === "P") {
+        if (tree.dataset.priority === "P") {
             return "pending";
         }
-        if (row.dataset.priority === "W") {
+        if (tree.dataset.priority === "W") {
             return "waiting";
         }
         if (!due) {
@@ -1236,6 +1205,9 @@ fn site_script() -> &'static str {
         }
         if (due === today) {
             return "today";
+        }
+        if (due === cutoffs.tomorrow) {
+            return "tomorrow";
         }
         if (due <= cutoffs.thisWeek) {
             return "this-week";
@@ -1284,7 +1256,7 @@ fn site_script() -> &'static str {
         return header;
     }
 
-    function compareRows(a, b) {
+    function compareTrees(a, b) {
         var priority = priorityKey(a.dataset.priority).valueOf() - priorityKey(b.dataset.priority).valueOf();
         if (priority !== 0) {
             return priority;
@@ -1300,40 +1272,149 @@ fn site_script() -> &'static str {
         return Number(a.dataset.order || 0) - Number(b.dataset.order || 0);
     }
 
-    function renumber(row, line) {
-        var lineNo = row.querySelector(".line-no");
-        if (lineNo) {
-            lineNo.textContent = String(line).padStart(3, " ");
+    function bucketRank(id) {
+        for (var i = 0; i < buckets.length; i += 1) {
+            if (buckets[i].id === id) {
+                return i;
+            }
+        }
+        return buckets.length;
+    }
+
+    function compareTaskUrgency(a, b, today, cutoffs) {
+        var bucket = bucketRank(bucketForTree(a, today, cutoffs)) -
+            bucketRank(bucketForTree(b, today, cutoffs));
+        if (bucket !== 0) {
+            return bucket;
+        }
+        var priority = priorityKey(a.dataset.priority).valueOf() -
+            priorityKey(b.dataset.priority).valueOf();
+        if (priority !== 0) {
+            return priority;
+        }
+        var dueA = a.dataset.due || "z";
+        var dueB = b.dataset.due || "z";
+        if (dueA < dueB) {
+            return -1;
+        }
+        if (dueA > dueB) {
+            return 1;
+        }
+        return Number(a.dataset.order || 0) - Number(b.dataset.order || 0);
+    }
+
+    function prepareActiveTree(tree, today, cutoffs) {
+        if (tree.dataset.rowKind === "done") {
+            return;
+        }
+        var rows = Array.prototype.slice.call(tree.querySelectorAll(".task-row"));
+        var roots = [];
+        var stack = [];
+        for (var i = 0; i < rows.length; i += 1) {
+            var node = {
+                row: rows[i],
+                depth: Number(rows[i].dataset.depth || 0),
+                children: [],
+                anchor: rows[i]
+            };
+            while (stack.length && stack[stack.length - 1].depth >= node.depth) {
+                stack.pop();
+            }
+            if (stack.length) {
+                stack[stack.length - 1].children.push(node);
+            } else {
+                roots.push(node);
+            }
+            stack.push(node);
+        }
+
+        function prepareBranch(node) {
+            for (var child = 0; child < node.children.length; child += 1) {
+                var candidate = prepareBranch(node.children[child]);
+                if (compareTaskUrgency(candidate, node.anchor, today, cutoffs) < 0) {
+                    node.anchor = candidate;
+                }
+            }
+            node.children.sort(function (a, b) {
+                return compareTaskUrgency(a.anchor, b.anchor, today, cutoffs);
+            });
+            return node.anchor;
+        }
+
+        var anchor = null;
+        for (var root = 0; root < roots.length; root += 1) {
+            var candidate = prepareBranch(roots[root]);
+            if (!anchor || compareTaskUrgency(candidate, anchor, today, cutoffs) < 0) {
+                anchor = candidate;
+            }
+        }
+        if (!anchor) {
+            return;
+        }
+        tree.dataset.due = anchor.dataset.due || "";
+        tree.dataset.done = anchor.dataset.done || "0";
+        tree.dataset.doneDate = anchor.dataset.doneDate || "";
+        tree.dataset.priority = anchor.dataset.priority || "";
+
+        function appendBranch(node) {
+            tree.appendChild(node.row);
+            for (var child = 0; child < node.children.length; child += 1) {
+                appendBranch(node.children[child]);
+            }
+        }
+        for (var orderedRoot = 0; orderedRoot < roots.length; orderedRoot += 1) {
+            appendBranch(roots[orderedRoot]);
         }
     }
 
-    function renderForDate(today) {
-        var list = document.querySelector(".task-list");
+    function treeRowCount(tree) {
+        return tree.querySelectorAll(".task-row").length;
+    }
+
+    function renumberTree(tree, line) {
+        var rows = tree.querySelectorAll(".task-row");
+        for (var i = 0; i < rows.length; i += 1) {
+            line += 1;
+            var lineNo = rows[i].querySelector(".line-no");
+            if (lineNo) {
+                lineNo.textContent = String(line).padStart(3, " ");
+            }
+        }
+        return line;
+    }
+
+    function updateTreeDueClasses(tree, today) {
+        var rows = tree.querySelectorAll(".task-row");
+        for (var i = 0; i < rows.length; i += 1) {
+            updateDueClasses(rows[i], today);
+        }
+    }
+
+    function renderListForDate(list, today) {
         if (!list) {
             return;
         }
-        if (!cachedRows) {
-            cachedRows = Array.prototype.slice.call(list.querySelectorAll(".task-row"));
-        }
+        var trees = Array.prototype.slice.call(list.querySelectorAll(".task-tree"));
         var grouped = {};
         var cutoffs = weekCutoffs(today);
         var total = 0;
         for (var i = 0; i < buckets.length; i += 1) {
             grouped[buckets[i].id] = [];
         }
-        for (var j = 0; j < cachedRows.length; j += 1) {
-            var row = cachedRows[j];
-            var bucket = bucketForRow(row, today, cutoffs);
-            row.dataset.currentBucket = bucket;
+        for (var j = 0; j < trees.length; j += 1) {
+            var tree = trees[j];
+            prepareActiveTree(tree, today, cutoffs);
+            var bucket = bucketForTree(tree, today, cutoffs);
+            tree.dataset.currentBucket = bucket;
             if (!bucket) {
                 continue;
             }
-            updateDueClasses(row, today);
-            grouped[bucket].push(row);
+            updateTreeDueClasses(tree, today);
+            grouped[bucket].push(tree);
         }
         for (var k = 0; k < buckets.length; k += 1) {
             if (buckets[k].id !== "done") {
-                grouped[buckets[k].id].sort(compareRows);
+                grouped[buckets[k].id].sort(compareTrees);
             }
         }
         clearList(list);
@@ -1343,10 +1424,12 @@ fn site_script() -> &'static str {
             if (!rows.length) {
                 continue;
             }
-            list.appendChild(makeHeader(bucketDef, rows.length));
+            var bucketCount = rows.reduce(function (count, tree) {
+                return count + treeRowCount(tree);
+            }, 0);
+            list.appendChild(makeHeader(bucketDef, bucketCount));
             for (var r = 0; r < rows.length; r += 1) {
-                total += 1;
-                renumber(rows[r], total);
+                total = renumberTree(rows[r], total);
                 list.appendChild(rows[r]);
             }
         }
@@ -1362,6 +1445,76 @@ fn site_script() -> &'static str {
         }
     }
 
+    function renderForDate(today) {
+        renderListForDate(document.querySelector(".task-list:not([hidden])"), today);
+    }
+
+    function setHidden(list, hidden) {
+        if (!list) {
+            return;
+        }
+        list.hidden = hidden;
+        list.setAttribute("aria-hidden", hidden ? "true" : "false");
+    }
+
+    function installPersonalReveal() {
+        var toggle = document.querySelector("[data-personal-toggle]");
+        var publicList = document.querySelector('[data-task-view="public"]');
+        var personalList = document.querySelector('[data-task-view="personal"]');
+        if (!toggle || !publicList || !personalList) {
+            return;
+        }
+        var heading = document.querySelector("[data-page-heading]");
+        var note = document.querySelector("[data-page-note]");
+        var publicHeading = heading ? heading.textContent : "@Paul";
+        var publicNote = note ? note.textContent : "";
+        var publicTitle = document.title;
+        var showingPersonal = false;
+        var keyBuffer = "";
+
+        function showPersonal(show) {
+            showingPersonal = show;
+            setHidden(publicList, show);
+            setHidden(personalList, !show);
+            document.body.classList.toggle("personal-visible", show);
+            toggle.setAttribute("aria-pressed", show ? "true" : "false");
+            if (heading) {
+                heading.textContent = show ? "@Paul + @Personal" : publicHeading;
+            }
+            if (note) {
+                note.textContent = show
+                    ? "Personal tasks included. Type personal again to hide."
+                    : publicNote;
+            }
+            document.title = show ? "@Paul + @Personal Tasks" : publicTitle;
+            renderForDate(localToday());
+        }
+
+        function togglePersonal() {
+            showPersonal(!showingPersonal);
+        }
+
+        document.addEventListener("keydown", function (event) {
+            var target = event.target;
+            var tag = target && target.tagName ? target.tagName.toLowerCase() : "";
+            if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey ||
+                    event.key.length !== 1 || tag === "input" || tag === "textarea" ||
+                    tag === "select" || (target && target.isContentEditable)) {
+                return;
+            }
+            keyBuffer = (keyBuffer + event.key.toLowerCase()).slice(-8);
+            if (keyBuffer === "personal") {
+                keyBuffer = "";
+                togglePersonal();
+            }
+        });
+        toggle.addEventListener("click", function (event) {
+            if (event.detail === 2) {
+                togglePersonal();
+            }
+        });
+    }
+
     function scheduleNextRefresh() {
         var now = new Date();
         var next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 5);
@@ -1372,52 +1525,13 @@ fn site_script() -> &'static str {
         }, Math.min(delay, 2147483647));
     }
 
-    function drawProjectTimelines() {
-        var timelines = document.querySelectorAll(".public-timeline");
-        for (var i = 0; i < timelines.length; i += 1) {
-            var timeline = timelines[i];
-            var svg = timeline.querySelector(".public-timeline-edges");
-            if (!svg) {
-                continue;
-            }
-            while (svg.firstChild) {
-                svg.removeChild(svg.firstChild);
-            }
-            svg.setAttribute("viewBox", "0 0 " + timeline.offsetWidth + " " + timeline.offsetHeight);
-            var nodes = timeline.querySelectorAll(".public-timeline-node");
-            var byId = {};
-            for (var n = 0; n < nodes.length; n += 1) {
-                byId[nodes[n].dataset.nodeId] = nodes[n];
-            }
-            for (var t = 0; t < nodes.length; t += 1) {
-                var target = nodes[t];
-                var dependencies = (target.dataset.depends || "").split(/\s+/).filter(Boolean);
-                for (var d = 0; d < dependencies.length; d += 1) {
-                    var source = byId[dependencies[d]];
-                    if (!source) {
-                        continue;
-                    }
-                    var x1 = source.offsetLeft + source.offsetWidth;
-                    var y1 = source.offsetTop + source.offsetHeight / 2;
-                    var x2 = target.offsetLeft;
-                    var y2 = target.offsetTop + target.offsetHeight / 2;
-                    var bend = x1 + Math.max(18, (x2 - x1) / 2);
-                    var path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-                    path.setAttribute("d", "M " + x1 + " " + y1 + " C " + bend + " " + y1 + ", " + bend + " " + y2 + ", " + x2 + " " + y2);
-                    svg.appendChild(path);
-                }
-            }
-        }
-    }
-
     function boot() {
+        installPersonalReveal();
         renderForDate(localToday());
-        drawProjectTimelines();
         scheduleNextRefresh();
     }
 
     window.tuxedoRefreshTasksForDate = renderForDate;
-    window.addEventListener("resize", drawProjectTimelines);
     if (document.readyState === "loading") {
         document.addEventListener("DOMContentLoaded", boot);
     } else {
@@ -1436,7 +1550,7 @@ fn stylesheet(theme: &Theme) -> String {
   --dim: {dim};
   --accent: {accent};
   --cursor: {cursor};
-  --project: {project};
+  --subtask: {subtask};
   --context: {context};
   --due: {due};
   --overdue: {overdue};
@@ -1475,49 +1589,24 @@ h1 {{
   font-size: 18px;
   letter-spacing: 0;
 }}
-.topbar p, .topbar time {{
+.topbar p, .topbar time, .version-toggle {{
   margin: 3px 0 0;
   color: var(--dim);
   font-size: 12px;
 }}
+.version-toggle {{
+  appearance: none;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  font-family: inherit;
+  cursor: default;
+}}
+.personal-visible .version-toggle {{ color: var(--context); }}
 .note {{
   margin: 10px 0 0;
   color: var(--dim);
   font-size: 12px;
-}}
-.projects {{
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  overflow-x: auto;
-  margin: 18px 0 10px;
-  padding-bottom: 3px;
-}}
-.nav-label {{
-  flex: 0 0 auto;
-  color: var(--dim);
-  font-size: 10px;
-  font-weight: 800;
-  letter-spacing: .12em;
-  margin-right: 2px;
-}}
-.project-link {{
-  display: inline-flex;
-  flex: 0 0 auto;
-  gap: 8px;
-  align-items: baseline;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 6px 10px;
-  color: var(--project);
-  background: var(--panel);
-  text-decoration: none;
-}}
-.project-link b {{ color: var(--dim); font-size: 11px; }}
-.project-link.active {{
-  border-color: var(--project);
-  color: var(--fg);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--project) 15%, transparent);
 }}
 .contexts {{
   display: flex;
@@ -1544,96 +1633,10 @@ h1 {{
   border-color: var(--accent);
   color: var(--fg);
 }}
-.project-overview {{
-  margin: 12px 0 30px;
-  padding: 22px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background:
-    radial-gradient(circle at 80% -60%, color-mix(in srgb, var(--project) 16%, transparent), transparent 52%),
-    var(--panel);
-}}
-.project-state {{ display: flex; gap: 8px; margin-bottom: 22px; }}
-.project-state span {{
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 3px 8px;
-  color: var(--dim);
-  font-size: 9px;
-  font-weight: 800;
-  letter-spacing: .12em;
-}}
-.project-state span:last-child {{ color: var(--project); border-color: var(--project); }}
-.project-eyebrow {{ margin: 0 0 7px; color: var(--dim); font-size: 10px; font-weight: 800; letter-spacing: .14em; }}
-.project-goal {{
-  max-width: 900px;
-  margin: 0;
-  color: var(--fg);
-  font: 500 clamp(18px, 2.2vw, 27px)/1.42 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  letter-spacing: -.016em;
-}}
-.project-horizon {{ display: flex; gap: 22px; margin-top: 15px; color: var(--dim); font-size: 10px; font-weight: 700; }}
-.project-horizon b {{ color: var(--fg); font-weight: 700; }}
-.public-timeline-heading {{ display: flex; justify-content: space-between; align-items: end; gap: 18px; margin: 30px 0 10px; }}
-.public-timeline-heading span {{ color: var(--dim); font-size: 10px; font-weight: 800; letter-spacing: .13em; }}
-.public-timeline-heading h2 {{ margin: 2px 0 0; font-size: 15px; }}
-.public-timeline-heading p {{ margin: 0; color: var(--dim); font-size: 10px; }}
-.public-timeline-heading i {{ display: inline-block; width: 24px; border-top: 2px dotted var(--project); margin-right: 6px; vertical-align: middle; }}
-.public-timeline-scroll {{ overflow-x: auto; border: 1px solid var(--border); border-radius: 9px; background: color-mix(in srgb, var(--bg) 82%, var(--panel)); }}
-.public-timeline {{ position: relative; min-width: 760px; isolation: isolate; }}
-.public-timeline::before {{
-  content: "";
-  position: absolute;
-  z-index: -2;
-  left: 132px;
-  right: 0;
-  top: 44px;
-  bottom: 0;
-  background: repeating-linear-gradient(to right, transparent 0, transparent 75px, color-mix(in srgb, var(--border) 75%, transparent) 75px, color-mix(in srgb, var(--border) 75%, transparent) 76px);
-}}
-.public-timeline-axis {{ position: absolute; left: 132px; right: 0; top: 0; height: 44px; border-bottom: 1px solid var(--border); }}
-.public-timeline-axis span {{ position: absolute; left: calc(var(--tick-left) * 100%); bottom: 9px; color: var(--dim); font-size: 9px; white-space: nowrap; }}
-.public-timeline-lane {{ position: absolute; left: 0; right: 0; height: 74px; border-bottom: 1px solid color-mix(in srgb, var(--border) 80%, transparent); }}
-.public-timeline-lane > span {{
-  position: sticky;
-  left: 0;
-  display: block;
-  width: 132px;
-  height: 100%;
-  padding: 15px 11px;
-  color: var(--dim);
-  background: linear-gradient(90deg, color-mix(in srgb, var(--bg) 82%, var(--panel)) 82%, transparent);
-  font-size: 9px;
-  font-weight: 800;
-  letter-spacing: .08em;
-  text-transform: uppercase;
-}}
-.public-timeline-node {{
-  position: absolute;
-  z-index: 3;
-  left: calc(132px + (100% - 146px) * var(--node-left));
-  width: max(108px, calc((100% - 146px) * var(--node-span)));
-  max-width: 250px;
-  min-height: 43px;
-  overflow: hidden;
-  padding: 7px 9px 7px 11px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  background: color-mix(in srgb, var(--panel) 88%, var(--project));
-  box-shadow: 0 8px 22px color-mix(in srgb, var(--bg) 65%, transparent);
-}}
-.public-timeline-node::before {{ content: ""; position: absolute; inset: 0 auto 0 0; width: 2px; background: var(--project); }}
-.public-timeline-node[data-status="done"] {{ opacity: .62; }}
-.public-timeline-node[data-status="blocked"]::before {{ background: var(--overdue); }}
-.public-timeline-node[data-status="active"]::before {{ background: var(--accent); }}
-.public-timeline-node strong {{ display: block; overflow: hidden; color: var(--fg); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }}
-.public-timeline-node small {{ display: block; margin-top: 3px; color: var(--dim); font-size: 8px; }}
-.public-timeline-edges {{ position: absolute; z-index: 1; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }}
-.public-timeline-edges path {{ fill: none; stroke: var(--project); stroke-width: 1.4; stroke-dasharray: 2 5; stroke-linecap: round; opacity: .72; }}
-.public-timeline-empty {{ position: absolute; inset: 44px 0 0 132px; display: grid; place-items: center; color: var(--dim); }}
 .task-list {{
   border-top: 1px solid transparent;
 }}
+.task-list[hidden] {{ display: none !important; }}
 .bucket {{
   display: flex;
   align-items: center;
@@ -1668,6 +1671,9 @@ h1 {{
 }}
 .task-row:hover {{
   background: var(--cursor);
+}}
+.task-tree {{
+  display: contents;
 }}
 .line-no, .status, .priority, .body {{
   min-height: 0;
@@ -1707,7 +1713,10 @@ h1 {{
   text-overflow: ellipsis;
   white-space: nowrap;
 }}
-.project {{ color: var(--project); }}
+.tree-prefix {{
+  color: var(--subtask);
+  white-space: pre;
+}}
 .context-token {{ color: var(--context); }}
 .due {{ color: var(--due); }}
 .due.overdue, .due.today {{ color: var(--overdue); font-weight: 800; }}
@@ -1717,7 +1726,7 @@ h1 {{
   color: var(--done);
 }}
 .task-row.done .body,
-.task-row.done .project,
+.task-row.done .tree-prefix,
 .task-row.done .context-token,
 .task-row.done .due,
 .task-row.done .length,
@@ -1734,17 +1743,15 @@ h1 {{
   .topbar {{
     grid-template-columns: auto minmax(0, 1fr);
   }}
-  .topbar time {{
+  .topbar time, .version-toggle {{
     grid-column: 1 / -1;
+    justify-self: start;
   }}
   .contexts {{
     overflow-x: auto;
     flex-wrap: nowrap;
     padding-bottom: 4px;
   }}
-  .project-overview {{ padding: 16px 10px; }}
-  .project-horizon {{ flex-direction: column; gap: 3px; }}
-  .public-timeline-heading p {{ display: none; }}
   .context {{
     white-space: nowrap;
   }}
@@ -1762,7 +1769,7 @@ h1 {{
         dim = css_color(theme.dim),
         accent = css_color(theme.accent),
         cursor = css_color(theme.cursor),
-        project = css_color(theme.project),
+        subtask = css_color(theme.subtask),
         context = css_color(theme.context),
         due = css_color(theme.due),
         overdue = css_color(theme.overdue),
@@ -1787,6 +1794,7 @@ mod tests {
     fn generated_site_has_context_pages_and_due_groups() {
         let tasks = todo::parse_file(
             "(1) 2026-06-01 today @Paul due:2026-06-26\n\
+             tomorrow @Paul due:2026-06-27\n\
              (P) pending @Paul due:2026-06-26\n\
              (W) waiting @Tanishq\n\
              hidden t:2026-07-01 @Benjamin\n\
@@ -1794,6 +1802,9 @@ mod tests {
              x 2026-06-10 2026-06-01 old finished @Paul due:2026-06-26\n\
              employee task @Benjamin\n\
              no context task\n\
+             journal task @JournalClub\n\
+             reading task @Reading\n\
+             mixed reading task @Paul @Reading\n\
              private @Personal due:2026-06-26\n\
              mixed private @Personal @Paul due:2026-06-26\n",
         );
@@ -1806,6 +1817,9 @@ mod tests {
         assert!(files.iter().any(|(p, _)| p == "tasks/paul/index.html"));
         assert!(files.iter().any(|(p, _)| p == "tasks/tanishq/index.html"));
         assert!(files.iter().any(|(p, _)| p == "tasks/benjamin/index.html"));
+        assert!(files.iter().any(|(p, _)| p == "tasks/reading/index.html"));
+        assert!(!files.iter().any(|(p, _)| p == "tasks/paper/index.html"));
+        assert!(files.iter().any(|(p, _)| p == "tasks/work/index.html"));
         assert!(files.iter().any(|(p, _)| p == "tasks/employees/index.html"));
         assert!(files.iter().any(|(p, _)| p == "tasks/c-suite/index.html"));
         assert!(
@@ -1832,18 +1846,29 @@ mod tests {
         assert!(all.contains(&format!(r#"href=".?v={version}">All</a>"#)));
         assert!(all.contains(&format!("<time>v {}</time>", &version[..12])));
         assert!(all.contains("Quick note: (A) represents top priority tasks."));
+        assert!(all.contains("<span>Work</span>"));
         assert!(all.contains("<span>Employees</span>"));
         assert!(all.contains("<span>C-Suite</span>"));
         assert!(all.contains("<span>No Context</span>"));
+        assert!(all.contains("<span>@Reading</span>"));
+        assert!(!all.contains("<span>@Paper</span>"));
         assert!(!all.contains("Paul+Personal"));
         assert!(all.contains(r#"data-generated-today="2026-06-26""#));
         assert!(all.contains(r#"data-bucket="today""#));
+        assert!(all.contains(r#"data-bucket="tomorrow""#));
         assert!(all.contains(r#"data-bucket="pending""#));
         assert!(all.contains(r#"data-row-kind="primary""#));
         assert!(all.contains(r#"data-due="2026-06-26""#));
         assert!(all.contains(r#"window.tuxedoRefreshTasksForDate"#));
         assert!(all.contains("scheduleNextRefresh"));
+        assert!(all.contains(r#"{ id: "tomorrow", label: "TOMORROW""#));
+        assert!(all.contains(r#"return "tomorrow""#));
         assert!(all.contains(r#"{ id: "pending", label: "PENDING""#));
+        assert!(all.contains(r#"data-task-view="public""#));
+        assert!(!all.contains(
+            r#"<section class="task-list" aria-label="Tasks" data-task-view="personal""#
+        ));
+        assert!(!all.contains(r#"<button class="version-toggle""#));
         assert!(!all.contains("private @Personal"));
         assert!(!all.contains("mixed private"));
         let paul = files
@@ -1851,15 +1876,40 @@ mod tests {
             .find(|(p, _)| p == "tasks/paul/index.html")
             .map(|(_, body)| *body)
             .unwrap();
-        assert!(paul.contains("TODAY"));
-        assert!(paul.contains("DONE"));
-        assert!(paul.contains("(1)"));
-        assert!(paul.contains("Priority 1"));
-        assert!(paul.contains("PENDING"));
-        assert!(paul.contains("Pending"));
-        assert!(paul.contains("finished today"));
-        assert!(!paul.contains("old finished"));
-        assert!(!paul.contains("mixed private"));
+        let paul_public = task_view_markup(paul, "public");
+        let paul_personal = task_view_markup(paul, "personal");
+        assert!(paul.contains(r#"<meta name="robots" content="noindex,nofollow">"#));
+        assert!(paul.contains("data-personal-toggle"));
+        assert!(paul.contains(r#"keyBuffer === "personal""#));
+        assert!(paul.contains("event.detail === 2"));
+        assert!(paul_public.contains("TODAY"));
+        assert!(paul_public.contains("TOMORROW"));
+        assert!(paul_public.contains("DONE"));
+        assert!(paul_public.contains("(1)"));
+        assert!(paul_public.contains("Priority 1"));
+        assert!(paul_public.contains("PENDING"));
+        assert!(paul_public.contains("Pending"));
+        assert!(paul_public.contains("finished today"));
+        assert!(!paul_public.contains("old finished"));
+        assert!(!paul_public.contains("private @Personal"));
+        assert!(!paul_public.contains("mixed private"));
+        assert!(paul_personal.contains(r#"hidden aria-hidden="true""#));
+        assert!(paul_personal.contains("private <span class=\"context-token\">@Personal</span>"));
+        assert!(paul_personal.contains("mixed private"));
+        assert!(paul_personal.contains("today <span class=\"context-token\">@Paul</span>"));
+        let work = files
+            .iter()
+            .find(|(p, _)| p == "tasks/work/index.html")
+            .map(|(_, body)| *body)
+            .unwrap();
+        assert!(work.contains(r#"today <span class="context-token">@Paul</span>"#));
+        assert!(work.contains("employee task"));
+        assert!(work.contains("waiting"));
+        assert!(work.contains("no context task"));
+        assert!(!work.contains("journal task"));
+        assert!(!work.contains("reading task"));
+        assert!(!work.contains("mixed reading task"));
+        assert!(!work.contains("private @Personal"));
         let employees = files
             .iter()
             .find(|(p, _)| p == "tasks/employees/index.html")
@@ -1869,6 +1919,7 @@ mod tests {
         assert!(!employees.contains("today @Paul"));
         assert!(!employees.contains("waiting @Tanishq"));
         assert!(!employees.contains("private @Personal"));
+        assert!(!employees.contains(r#"<button class="version-toggle""#));
         let c_suite = files
             .iter()
             .find(|(p, _)| p == "tasks/c-suite/index.html")
@@ -1892,7 +1943,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_site_is_stable_when_public_tasks_are_unchanged() {
+    fn personal_task_changes_update_the_hidden_paul_page_and_sync_id() {
         let tasks = todo::parse_file(
             "(A) 2026-06-01 public @Paul due:2026-06-26\n\
              private original @Personal due:2026-06-26\n",
@@ -1902,24 +1953,24 @@ mod tests {
              private changed @Personal due:2026-07-01\n",
         );
 
-        let first = generated_files_for_test(&generate_site(
-            &tasks,
-            "2026-06-26",
-            Path::new("/tmp/todo.txt"),
-        ));
-        let second = generated_files_for_test(&generate_site(
-            &tasks,
-            "2026-06-26",
-            Path::new("/tmp/todo.txt"),
-        ));
-        let third = generated_files_for_test(&generate_site(
-            &private_changed,
-            "2026-06-26",
-            Path::new("/tmp/todo.txt"),
-        ));
+        let first = generate_site(&tasks, "2026-06-26", Path::new("/tmp/todo.txt"));
+        let second = generate_site(&tasks, "2026-06-26", Path::new("/tmp/todo.txt"));
+        let third = generate_site(&private_changed, "2026-06-26", Path::new("/tmp/todo.txt"));
 
-        assert_eq!(first, second);
-        assert_eq!(first, third);
+        assert_eq!(first.sync_id, second.sync_id);
+        assert_ne!(first.sync_id, third.sync_id);
+        let first_files = generated_files_for_test(&first);
+        let third_files = generated_files_for_test(&third);
+        assert!(!file_body(&first_files, "tasks/index.html").contains("private original"));
+        assert!(!file_body(&third_files, "tasks/index.html").contains("private changed"));
+        assert!(
+            task_view_markup(file_body(&first_files, "tasks/paul/index.html"), "personal")
+                .contains("private original")
+        );
+        assert!(
+            task_view_markup(file_body(&third_files, "tasks/paul/index.html"), "personal")
+                .contains("private changed")
+        );
     }
 
     #[test]
@@ -1936,101 +1987,206 @@ mod tests {
     }
 
     #[test]
-    fn published_project_page_renders_plan_but_never_private_evidence() {
-        use crate::project_plan::{
-            NodeOrigin, NodeStatus, ProjectLane, ProjectNode, ProjectPlan, ProjectStatus,
-            ProposalState, SourceEvidence,
-        };
+    fn internal_modified_metadata_is_not_published_or_versioned() {
+        let original = todo::parse_file("2026-06-01 public @Paul due:2026-06-26\n");
+        let modified = todo::parse_file(
+            "2026-06-01 public @Paul due:2026-06-26 modified:2026-07-20T21:30:00.000Z\n",
+        );
+        let first = generate_site(&original, "2026-06-26", Path::new("/tmp/todo.txt"));
+        let second = generate_site(&modified, "2026-06-26", Path::new("/tmp/todo.txt"));
 
+        assert_eq!(first.sync_id, second.sync_id);
+        assert!(
+            second
+                .files
+                .iter()
+                .all(|file| !file.body.contains("modified:"))
+        );
+    }
+
+    #[test]
+    fn inline_notes_are_not_published_or_versioned() {
+        let original = todo::parse_file("2026-06-01 public @Paul due:2026-06-26\n");
+        let noted = todo::parse_file(concat!(
+            r#"2026-06-01 public @Paul due:2026-06-26 notes:"private Mayo detail""#,
+            "\n"
+        ));
+        let first = generate_site(&original, "2026-06-26", Path::new("/tmp/todo.txt"));
+        let second = generate_site(&noted, "2026-06-26", Path::new("/tmp/todo.txt"));
+
+        assert_eq!(first.sync_id, second.sync_id);
+        assert!(second.files.iter().all(|file| {
+            !file.body.contains("private Mayo detail") && !file.body.contains("notes:")
+        }));
+    }
+
+    #[test]
+    fn generated_site_keeps_tree_blocks_intact_and_uses_descendant_urgency() {
         let tasks = todo::parse_file(
-            "Build evaluator +MedArena @Paul uid:task-public\n\
-             private discussion +MedArena @Personal uid:task-private\n",
+            "Parent later @Paul due:2026-08-01\n\
+             \tChild urgent @Paul due:2026-06-25\n\
+             \t\tGrandchild @Paul\n\
+             Other today @Paul due:2026-06-26\n",
         );
-        let accepted = ProjectNode {
-            id: "rubric".into(),
-            title: "Draft <clinical> rubric".into(),
-            task_uid: Some("task-public".into()),
-            lane_id: Some("research".into()),
-            start: Some("2026-07-20".into()),
-            end: Some("2026-08-01".into()),
-            status: NodeStatus::Active,
-            origin: NodeOrigin::Ai,
-            proposal_state: ProposalState::Accepted,
-            source_ids: vec!["notion-secret".into()],
-            ..ProjectNode::default()
-        };
-        let suggested = ProjectNode {
-            id: "secret-suggestion".into(),
-            title: "Unapproved acquisition".into(),
-            proposal_state: ProposalState::Suggested,
-            ..ProjectNode::default()
-        };
-        let project = ProjectPlan {
-            id: "medarena".into(),
-            name: "MedArena".into(),
-            goal: "Ship a <rigorous> clinical evaluator".into(),
-            start: Some("2026-07-17".into()),
-            target: Some("2026-09-30".into()),
-            status: ProjectStatus::Active,
-            proposal_state: ProposalState::Accepted,
-            publish: true,
-            lanes: vec![ProjectLane {
-                id: "research".into(),
-                name: "Research".into(),
-            }],
-            nodes: vec![accepted, suggested],
-            evidence_ids: vec!["notion-secret".into()],
-        };
-        let private_project = ProjectPlan {
-            id: "private-plan".into(),
-            name: "PrivatePlan".into(),
-            goal: "Never publish this goal".into(),
-            publish: false,
-            ..ProjectPlan::default()
-        };
-        let catalog = ProjectCatalog {
-            revision: 4,
-            projects: vec![project, private_project],
-            evidence: vec![SourceEvidence {
-                id: "notion-secret".into(),
-                provider: "notion".into(),
-                title: "Confidential operating plan".into(),
-                summary: "PRIVATE EVIDENCE EXCERPT".into(),
-                ..SourceEvidence::default()
-            }],
-            ..ProjectCatalog::default()
-        };
-        let site = generate_site_with_projects(
-            &tasks,
-            "2026-07-17",
-            Path::new("/tmp/todo.txt"),
-            &catalog.public_projection(),
-        );
+        let site = generate_site(&tasks, "2026-06-26", Path::new("/tmp/todo.txt"));
         let files = generated_files_for_test(&site);
-        let root = files
-            .iter()
-            .find(|(path, _)| path == "tasks/index.html")
-            .map(|(_, body)| body)
-            .unwrap();
-        let project_page = files
-            .iter()
-            .find(|(path, _)| path == "tasks/projects/medarena/index.html")
-            .map(|(_, body)| body)
-            .unwrap();
+        let root = file_body(&files, "tasks/index.html");
 
-        assert!(root.contains("projects/medarena/"));
-        assert!(project_page.contains("Ship a &lt;rigorous&gt; clinical evaluator"));
-        assert!(project_page.contains("Draft &lt;clinical&gt; rubric"));
-        assert!(project_page.contains("public-timeline-edges"));
-        assert!(project_page.contains("data-depends"));
-        assert!(project_page.contains("Build evaluator"));
-        assert!(!project_page.contains("task-public"));
-        assert!(!project_page.contains("task-private"));
-        assert!(!project_page.contains("private discussion"));
-        assert!(!project_page.contains("Unapproved acquisition"));
-        assert!(!project_page.contains("notion-secret"));
-        assert!(!project_page.contains("PRIVATE EVIDENCE EXCERPT"));
-        assert!(!project_page.contains("Never publish this goal"));
+        let parent = root.find("Parent later").unwrap();
+        let child = root.find("Child urgent").unwrap();
+        let grandchild = root.find("Grandchild").unwrap();
+        let other = root.find("Other today").unwrap();
+        assert!(parent < child && child < grandchild && grandchild < other);
+        let tree_start = root[..parent].rfind(r#"<div class="task-tree""#).unwrap();
+        let tree_end = tree_start + root[tree_start..].find("</div>").unwrap();
+        assert!(grandchild < tree_end && tree_end < other);
+        assert!(root.contains(r#"class="task-tree" role="group" data-tree-root="0" data-row-kind="primary" data-bucket="overdue" data-due="2026-06-25""#));
+        assert!(row_markup(root, "Parent later").contains(r#"data-depth="0""#));
+        assert!(row_markup(root, "Child urgent").contains(r#"data-depth="1""#));
+        assert!(row_markup(root, "Grandchild").contains(r#"data-depth="2""#));
+        assert!(row_markup(root, "Child urgent").contains("└─ "));
+        assert!(row_markup(root, "Grandchild").contains("│  └─ "));
+        assert!(root.contains(r#"querySelectorAll(".task-tree")"#));
+    }
+
+    #[test]
+    fn generated_site_orders_sibling_subtrees_by_descendant_urgency_then_priority() {
+        let tasks = todo::parse_file(
+            "Parent later @Paul due:2026-08-01\n\
+             \tLater branch @Paul due:2026-07-03\n\
+             \t\tToday grandchild @Paul due:2026-06-26\n\
+             \tTomorrow low @Paul due:2026-06-27\n\
+             \t(A) Tomorrow high @Paul due:2026-06-27\n\
+             \tNext week @Paul due:2026-07-01\n",
+        );
+        let rows = visible_rows_with_filter(&tasks, "2026-06-26", &Filter::default(), |_| true);
+        let indices = rows.iter().map(|row| row.idx).collect::<Vec<_>>();
+
+        assert_eq!(indices, vec![0, 1, 2, 4, 3, 5]);
+        assert!(rows.iter().all(|row| row.bucket == ListDueBucket::Today));
+    }
+
+    #[test]
+    fn recent_completed_due_today_tree_renders_only_once() {
+        let tasks = todo::parse_file(
+            "x 2026-06-26 2026-06-01 Finished parent @Paul due:2026-06-26\n\
+             \tx 2026-06-26 2026-06-01 Finished child @Paul due:2026-06-26\n",
+        );
+        let site = generate_site(&tasks, "2026-06-26", Path::new("/tmp/todo.txt"));
+        let files = generated_files_for_test(&site);
+        let root = file_body(&files, "tasks/index.html");
+
+        assert_eq!(root.matches("Finished parent").count(), 1);
+        assert_eq!(root.matches("Finished child").count(), 1);
+        assert_eq!(root.matches(r#"<article class="task-row done"#).count(), 2);
+        assert!(!root.contains(r#"data-row-kind="primary" data-bucket="today"#));
+    }
+
+    #[test]
+    fn context_and_privacy_filtering_promote_visible_descendants() {
+        let tasks = todo::parse_file(
+            "Private parent @Personal\n\
+             \tVisible child @Paul\n\
+             \t\tVisible grandchild @Paul\n\
+             \tOther child @Tanishq\n\
+             Public parent @Paul\n\
+             \tHidden intermediate @Tanishq\n\
+             \t\tMatching grandchild @Paul\n",
+        );
+        let site = generate_site(&tasks, "2026-06-26", Path::new("/tmp/todo.txt"));
+        let files = generated_files_for_test(&site);
+        let paul = file_body(&files, "tasks/paul/index.html");
+        let public = task_view_markup(paul, "public");
+        let personal = task_view_markup(paul, "personal");
+
+        assert!(!public.contains("Private parent"));
+        assert!(!public.contains("Other child"));
+        assert!(!public.contains("Hidden intermediate"));
+        assert!(row_markup(public, "Visible child").contains(r#"data-depth="0""#));
+        assert!(row_markup(public, "Visible grandchild").contains(r#"data-depth="1""#));
+        assert!(row_markup(public, "Public parent").contains(r#"data-depth="0""#));
+        assert!(row_markup(public, "Matching grandchild").contains(r#"data-depth="1""#));
+
+        assert!(row_markup(personal, "Private parent").contains(r#"data-depth="0""#));
+        assert!(row_markup(personal, "Visible child").contains(r#"data-depth="1""#));
+        assert!(row_markup(personal, "Visible grandchild").contains(r#"data-depth="2""#));
+        assert!(!personal.contains("Other child"));
+        assert!(!personal.contains("Hidden intermediate"));
+    }
+
+    #[test]
+    fn priority_only_descendant_can_reorder_its_tree() {
+        let tasks = todo::parse_file(
+            "Ordinary root @Paul\n\
+             Parent @Paul\n\
+             \t(A) Priority child @Paul\n",
+        );
+        let site = generate_site(&tasks, "2026-06-26", Path::new("/tmp/todo.txt"));
+        let files = generated_files_for_test(&site);
+        let root = file_body(&files, "tasks/index.html");
+
+        let parent = root.find("Parent <span").unwrap();
+        let child = root.find("Priority child").unwrap();
+        let ordinary = root.find("Ordinary root").unwrap();
+        assert!(parent < child && child < ordinary);
+        assert!(root.contains(r#"data-tree-root="1" data-row-kind="primary" data-bucket="no-due" data-due="" data-done="0" data-done-date="" data-priority="A""#));
+    }
+
+    #[test]
+    fn generated_site_has_no_legacy_plan_pages_or_markup() {
+        let tasks = todo::parse_file("Task with +legacy text @Paul\n");
+        let site = generate_site(&tasks, "2026-06-26", Path::new("/tmp/todo.txt"));
+        let files = generated_files_for_test(&site);
+        let root = file_body(&files, "tasks/index.html");
+
+        assert!(!files.iter().any(|(path, _)| path.contains("/projects/")));
+        assert!(root.contains("Task with +legacy text"));
+        for (path, body) in &files {
+            for legacy in [
+                "project-overview",
+                "public-timeline",
+                "BIG PICTURE",
+                "PROJECTED PATH",
+                "class=\"project\"",
+            ] {
+                assert!(
+                    !body.contains(legacy),
+                    "legacy output remained in {path}: {legacy}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sync_id_changes_when_only_depth_changes() {
+        let flat = todo::parse_file("Parent\nChild\n");
+        let nested = todo::parse_file("Parent\n\tChild\n");
+        let flat = generate_site(&flat, "2026-06-26", Path::new("/tmp/todo.txt"));
+        let nested = generate_site(&nested, "2026-06-26", Path::new("/tmp/todo.txt"));
+        assert_ne!(flat.sync_id, nested.sync_id);
+    }
+
+    fn file_body<'a>(files: &'a [(String, String)], path: &str) -> &'a str {
+        files
+            .iter()
+            .find(|(candidate, _)| candidate == path)
+            .map(|(_, body)| body.as_str())
+            .unwrap()
+    }
+
+    fn row_markup<'a>(page: &'a str, needle: &str) -> &'a str {
+        let needle = page.find(needle).unwrap();
+        let start = page[..needle].rfind("<article").unwrap();
+        let end = needle + page[needle..].find("</article>").unwrap();
+        &page[start..end]
+    }
+
+    fn task_view_markup<'a>(page: &'a str, view: &str) -> &'a str {
+        let marker = format!(r#"data-task-view="{view}""#);
+        let marker = page.find(&marker).unwrap();
+        let start = page[..marker].rfind("<section").unwrap();
+        let end = start + page[start..].find("</section>").unwrap() + "</section>".len();
+        &page[start..end]
     }
 
     fn generated_files_for_test(site: &GeneratedSite) -> Vec<(String, String)> {

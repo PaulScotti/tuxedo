@@ -8,12 +8,12 @@ use chrono::{Local, NaiveDateTime};
 use crate::config::Config;
 use crate::core::Store;
 use crate::core::outcome::{DrainReport, Reconcile};
-use crate::note;
 use crate::serve::{self, ShareInfo};
 use crate::theme::{self, Theme};
 use crate::todo::Task;
 
-mod ai_project;
+const DEFAULT_NEW_TASK_CONTEXT: &str = "@Paul";
+
 mod autocomplete;
 mod bulk;
 mod chord;
@@ -24,7 +24,6 @@ mod mutations;
 pub mod palette;
 mod picker;
 mod prefs;
-mod project;
 mod saved;
 mod selection;
 mod types;
@@ -33,12 +32,11 @@ mod visibility;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub use crate::core::Archive;
 pub use crate::core::History;
 pub use crate::core::filter::{ListDueBucket, ordered_unique};
 pub use autocomplete::{ActiveToken, AutocompleteTarget, TokenKind, active_token};
 pub use chord::Chord;
-pub use draft::{DialogInputMode, DraftCursor, DraftState};
+pub use draft::{DraftCursor, DraftState};
 pub use draft_overlay::{
     BuilderField, CalendarState, CalendarTarget, DraftOverlay, OverlayKind, PriorityChooserState,
     REC_UNIT_ORDER, RecurrenceBuilderState, SLASH_ENTRIES, SlashEntry, SlashKind, SlashMenuState,
@@ -47,34 +45,38 @@ pub use draft_overlay::{
 pub use flash::Flash;
 pub use palette::CommandPaletteState;
 pub use prefs::{Layout, Prefs};
-pub use project::ProjectFilterRow;
 pub use selection::Selection;
 pub use types::{
-    AUTOCOMPLETE_CAP, AddOutcome, ContextGroup, Density, FLASH_TTL, Filter, LEADER_WINDOW, Mode,
-    ProjectDashboardState, ProjectEditTarget, SavedFilter, Sort, UNDO_LIMIT, View, WeekStart,
+    AUTOCOMPLETE_CAP, AddOutcome, ContextGroup, Density, EditField, FLASH_TTL, Filter,
+    LEADER_WINDOW, Mode, SavedFilter, Sort, UNDO_LIMIT, WeekStart,
 };
 pub use visibility::GroupKey;
 
 pub struct App {
-    /// The headless durable store: tasks, archive, history, persistence, and
-    /// `today`. Mutate via the methods on `App` (which map store outcomes to
-    /// flash messages and refresh the visible cache); read via `tasks()`,
-    /// `archive()`, `task_raw()`, etc.
+    /// The headless durable store: tasks, history, persistence, and `today`.
     pub(crate) store: Store,
-    /// Crate-private: writing here would not invalidate `visible_cache`.
-    /// Read via `view()`; mutate via `set_view()`.
-    pub(crate) view: View,
     pub mode: Mode,
     pub prefs: Prefs,
     pub cursor: usize,
-    /// Per-view saved cursor, indexed by `View::idx()`. `set_view` snapshots
-    /// the outgoing view's cursor here and restores the incoming view's, so
-    /// each view remembers where the user last was.
-    pub(crate) view_cursor: [usize; 2],
     /// Crate-private: same reason as `view` — `visible_cache` would drift.
-    /// Read via `filter()`; mutate via `set_search`/`set_project`/etc.
+    /// Read via `filter()`; mutate via the filter setter methods.
     pub(crate) filter: Filter,
     pub draft: DraftState,
+    /// Optional task details for the Add/Edit Task form. Kept separate from
+    /// `draft` so metadata completion and syntax helpers remain scoped to the
+    /// actual task line.
+    edit_notes: DraftState,
+    edit_field: EditField,
+    /// Add-form checkbox. Editing an existing task never changes completion
+    /// state through this control; that remains the list-level `x` action.
+    add_already_done: bool,
+    /// Parent selected when a child editor was opened. `None` means the
+    /// draft creates an ordinary root task.
+    pub(crate) draft_parent: Option<usize>,
+    /// Absolute index of the subtree waiting for a destination after the user
+    /// presses Tab. While set, a task click (or Enter on the cursor) chooses
+    /// the new parent; structural changes clear it before indices can drift.
+    pending_nest: Option<usize>,
     pub selection: Selection,
     flash_state: Flash,
     pub chord: Chord,
@@ -88,8 +90,7 @@ pub struct App {
     visible_cache: Vec<usize>,
     /// Parallel to `visible_cache`: `visible_groups[i]` is the group key for
     /// the row at `visible_cache[i]`. `GroupKey::None` for List under
-    /// `Sort::File`; priority/due bucket keys under other List sorts; date
-    /// keys for Archive. Renderers read this to draw section headers.
+    /// `Sort::File`; priority/due bucket keys under other list sorts.
     visible_groups: Vec<crate::app::visibility::GroupKey>,
     /// Latest known release tag, populated asynchronously by the update
     /// checker. `None` while we haven't heard back (or the check is disabled,
@@ -117,75 +118,59 @@ pub struct App {
     /// This writes the generated pages, commits them, and pushes the website
     /// repo off-thread so the terminal stays responsive.
     site_sync: Option<Receiver<Result<crate::site::SiteSyncReport, String>>>,
-    /// AI classifications for newly-added projectless tasks. Each request is
-    /// independent so rapid capture/add flows can finish out of order.
-    ai_project_jobs: Vec<ai_project::PendingAiProject>,
-    /// One coherent backlog taxonomy request, started explicitly from the
-    /// command palette. Kept separate from per-task auto assignments.
-    ai_project_batch: Option<ai_project::PendingAiProjectBatch>,
-    /// One supervised portfolio-level Terra request. Its result can only
-    /// stage suggestions in the private project sidecar.
-    ai_portfolio_refresh: Option<ai_project::PendingAiPortfolioRefresh>,
-    /// Whether terminal mouse capture is currently active. When false, the
-    /// terminal owns drag selection so visible text can be copied normally.
-    mouse_capture: bool,
-    /// User-named saved searches, loaded from config at startup and
-    /// upserted via `fs`. Recalled with the `ff` picker.
+    /// User-named saved searches, loaded from config at startup and managed
+    /// through the command palette.
     pub saved_filters: Vec<SavedFilter>,
-    /// The search string that was active when the `ff` picker opened, so
+    /// The search string that was active when the saved-search picker opened, so
     /// cancelling (`Esc`) restores it instead of leaving the previewed
     /// filter applied. `None` outside `Mode::PickSavedFilter`.
     saved_pick_restore: Option<String>,
-    /// Index into `saved_filters` of the row the `ff` picker currently
+    /// Index into `saved_filters` of the row the saved-search picker currently
     /// previews. Tracked explicitly rather than re-derived from
     /// `filter.search` so duplicate queries don't strand j/k. Only
     /// meaningful while `Mode::PickSavedFilter`; re-seeded on each open.
     saved_pick_idx: usize,
     pub command_palette: CommandPaletteState,
-    /// Selection/edit state for the expanded project dashboard. The active
-    /// project name is copied here when the overlay opens so later filter
-    /// changes cannot retarget an in-progress edit.
-    pub(crate) project_dashboard: ProjectDashboardState,
-    /// Vertical scroll offset (rows from the top of the line list) for each
-    /// view, keyed by `View::idx()`. Updated at render time via `Cell` so the
-    /// renderer can keep the cursor row visible without taking `&mut self`.
-    pub(crate) view_scroll: [Cell<u16>; 2],
-    /// Handle to the in-TUI capture server. `None` until the first time
-    /// the user presses `s` (or invokes "show capture QR" from the
+    /// Vertical scroll offset (rows from the top of the line list). Updated at
+    /// render time via `Cell` so the renderer can keep the cursor row visible
+    /// without taking `&mut self`.
+    pub(crate) view_scroll: Cell<u16>,
+    /// Handle to the in-TUI browser workspace. `None` until the first time
+    /// the user presses `s` (or invokes "open browser workspace" from the
     /// palette). Once bound, the entry stays for the rest of the
     /// session and the overlay just re-displays the saved QR.
     share: Option<ShareInfo>,
-    /// Root used to resolve all relative task-note attachments.
-    notes_dir: PathBuf,
-    /// Editor launch is deferred until the event loop can restore the TUI.
-    pending_editor_path: Option<PathBuf>,
+    /// Browser requests waiting to run on the App/Store owner thread.
+    task_commands: Option<Receiver<serve::tasks::TaskCommand>>,
     /// Theme index captured when the theme picker opened, so cancel
     /// can restore it.
     theme_pick_orig: usize,
 }
 
 impl App {
-    /// Construct an App whose archive is the sibling `done.txt` of `file_path`.
+    /// Construct a single-file App.
     pub fn new(file_path: PathBuf, body: String, today: String, cfg: Config) -> Self {
         let store = Store::new(file_path.clone(), body, today);
         Self::from_store(store, file_path, cfg)
     }
 
-    /// Like [`App::new`] but with an explicit `done.txt` path (e.g. `DONE_FILE`).
-    pub fn new_with_done(
+    /// Construct an App whose live tasks are merged from the ordinary todo
+    /// file and a dedicated `@Personal` file while keeping one TUI list.
+    pub fn new_with_personal(
         file_path: PathBuf,
-        done_path: PathBuf,
+        personal_path: PathBuf,
         body: String,
+        personal_body: String,
         today: String,
         cfg: Config,
     ) -> Self {
-        let store = Store::new_with_done(file_path.clone(), done_path, body, today);
+        let store =
+            Store::new_with_personal(file_path.clone(), personal_path, body, personal_body, today);
         Self::from_store(store, file_path, cfg)
     }
 
     fn from_store(store: Store, file_path: PathBuf, cfg: Config) -> Self {
         // Read saved filters before `cfg` is moved into `Prefs::from_config`.
-        let notes_dir = note::notes_dir_from_config(cfg.notes_dir.as_deref());
         let saved_filters = cfg
             .filters
             .iter()
@@ -196,13 +181,16 @@ impl App {
             .collect();
         let mut app = Self {
             store,
-            view: View::List,
             mode: Mode::Normal,
             prefs: Prefs::from_config(cfg),
             cursor: 0,
-            view_cursor: [0; 2],
             filter: Filter::default(),
             draft: DraftState::default(),
+            edit_notes: DraftState::default(),
+            edit_field: EditField::Task,
+            add_already_done: false,
+            draft_parent: None,
+            pending_nest: None,
             selection: Selection::default(),
             flash_state: Flash::default(),
             chord: Chord::default(),
@@ -220,19 +208,13 @@ impl App {
             gcal_today_refresh: None,
             gcal_clock_tick: calendar_clock_tick(),
             site_sync: None,
-            ai_project_jobs: Vec::new(),
-            ai_project_batch: None,
-            ai_portfolio_refresh: None,
-            mouse_capture: false,
             saved_filters,
             saved_pick_restore: None,
             saved_pick_idx: 0,
             command_palette: CommandPaletteState::default(),
-            project_dashboard: ProjectDashboardState::default(),
-            view_scroll: [Cell::new(0), Cell::new(0)],
+            view_scroll: Cell::new(0),
             share: None,
-            notes_dir,
-            pending_editor_path: None,
+            task_commands: None,
             theme_pick_orig: 0,
         };
         app.recompute_visible();
@@ -240,25 +222,34 @@ impl App {
     }
 
     /// Rebind the App to a different on-disk file at runtime, replacing the
-    /// store (tasks, archive, history, external-change baseline) with a fresh
-    /// one for `file_path`/`done_path` loaded from `body`. Prefs, saved
+    /// store (tasks, history, external-change baseline) with a fresh one for
+    /// `file_path` loaded from `body`. Prefs, saved
     /// filters, theme, and config live on `App` and are left intact. Used by
     /// the first-run welcome prompt to swap from the placeholder file to the
     /// chosen one. Resets the cursor and recomputes the visible cache.
-    pub fn open_file(&mut self, file_path: PathBuf, done_path: PathBuf, body: String) {
+    pub fn open_file(&mut self, file_path: PathBuf, body: String) {
         let today = self.store.today().to_string();
-        self.store = Store::new_with_done(file_path.clone(), done_path, body, today);
-        self.ai_project_jobs.clear();
-        self.ai_project_batch = None;
-        self.ai_portfolio_refresh = None;
-        self.project_dashboard = ProjectDashboardState::default();
-        self.pending_editor_path = None;
+        self.store = Store::new(file_path.clone(), body, today);
+        self.clear_visual_selection();
+        self.finish_task_edit();
+        self.draft_parent = None;
+        self.pending_nest = None;
         self.file_path = file_path;
         self.cursor = 0;
         self.recompute_visible();
     }
 
-    /// Idempotent: bind the capture server on first call, then store
+    /// Move every `@Personal` task to the configured personal file and every
+    /// other task to the primary file. No-op for ordinary single-file Apps.
+    pub fn ensure_personal_partition(&mut self) -> Result<bool, crate::core::StoreError> {
+        let changed = self.store.ensure_personal_partition()?;
+        if changed {
+            self.recompute_visible();
+        }
+        Ok(changed)
+    }
+
+    /// Idempotent: bind the browser workspace on first call, then store
     /// the [`ShareInfo`] so subsequent calls just re-show the overlay.
     ///
     /// First-call behavior: if the user has a persisted token + port in
@@ -289,12 +280,12 @@ impl App {
             None => serve::net::generate_token().map_err(|e| format!("token: {e}"))?,
         };
         let requested_port = cfg.share_port.unwrap_or(0);
-        let info = match serve::start(self.file_path.clone(), token.clone(), requested_port) {
+        let (commands, receiver) = serve::tasks::command_channel();
+        let info = match serve::start(token.clone(), requested_port, commands.clone()) {
             Ok(info) => info,
             Err(_) if requested_port != 0 => {
                 // Configured port is taken — fall back to OS-assigned.
-                serve::start(self.file_path.clone(), token.clone(), 0)
-                    .map_err(|e| format!("bind: {e}"))?
+                serve::start(token.clone(), 0, commands).map_err(|e| format!("bind: {e}"))?
             }
             Err(e) => return Err(format!("bind: {e}")),
         };
@@ -307,11 +298,308 @@ impl App {
         if let Err(e) = to_save.save() {
             self.flash(format!("share config save failed: {e}"));
         }
+        self.task_commands = Some(receiver);
         Ok(info)
     }
 
     pub fn share_info(&self) -> Option<&ShareInfo> {
         self.share.as_ref()
+    }
+
+    /// Run all browser requests currently queued by the workspace server. The
+    /// HTTP thread only transports typed commands; this method is the sole
+    /// owner of task mutation and therefore preserves reconciliation + undo.
+    pub fn poll_task_commands(&mut self) -> bool {
+        let mut pending = Vec::new();
+        let mut disconnected = false;
+        if let Some(receiver) = &self.task_commands {
+            loop {
+                match receiver.try_recv() {
+                    Ok(command) => pending.push(command),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.task_commands = None;
+        }
+
+        let mut changed = false;
+        for command in pending {
+            let before = self.task_revision();
+            let result = self.apply_task_command(command.expected_revision, command.operation);
+            changed |= result
+                .as_ref()
+                .is_ok_and(|snapshot| snapshot.revision != before);
+            let _ = command.reply.send(result);
+        }
+        changed
+    }
+
+    fn apply_task_command(
+        &mut self,
+        expected_revision: Option<String>,
+        operation: serve::tasks::TaskOperation,
+    ) -> serve::tasks::TaskCommandResult {
+        use crate::core::{
+            AddOutcome, CompleteOutcome, DeleteOutcome, EditOutcome, HierarchyOutcome,
+        };
+        use serve::tasks::{TaskCommandError, TaskOperation};
+
+        match self.store.reconcile() {
+            Reconcile::Unchanged => {}
+            Reconcile::Reloaded => self.on_reload(),
+            Reconcile::ReadError => {
+                return Err(TaskCommandError::Internal(
+                    "could not verify the task file".into(),
+                ));
+            }
+        }
+        if expected_revision
+            .as_deref()
+            .is_some_and(|expected| expected != self.task_revision())
+        {
+            return Err(TaskCommandError::Conflict);
+        }
+
+        let mut follow = None;
+        let mut flash = None;
+        match operation {
+            TaskOperation::Snapshot => {}
+            TaskOperation::Add { text, parent_index } => {
+                let mut text = text;
+                if crate::nl::looks_like_natural_language(&text)
+                    && let Ok(today) =
+                        chrono::NaiveDate::parse_from_str(self.store.today(), "%Y-%m-%d")
+                    && let Some(parsed) = crate::nl::try_parse(&text, today)
+                {
+                    if parsed.body.trim().is_empty() {
+                        return Err(TaskCommandError::Invalid(
+                            "add a task description before its date or context".into(),
+                        ));
+                    }
+                    text = crate::nl::format_as_todo_txt(&parsed);
+                }
+                if !has_context_token(&text) {
+                    let inherited = parent_index
+                        .and_then(|parent| self.store.tasks().get(parent))
+                        .map(|parent| parent.contexts.as_slice())
+                        .unwrap_or_default();
+                    if inherited.is_empty() {
+                        text.push(' ');
+                        text.push_str(DEFAULT_NEW_TASK_CONTEXT);
+                    } else {
+                        for context in inherited {
+                            text.push(' ');
+                            text.push('@');
+                            text.push_str(context);
+                        }
+                    }
+                }
+                let outcome = match parent_index {
+                    Some(parent) => self.store.add_finalized_subtask(parent, &text),
+                    None => self.store.add_finalized(&text),
+                };
+                match outcome {
+                    AddOutcome::Added { abs } => {
+                        follow = Some(abs);
+                        flash = Some(if parent_index.is_some() {
+                            "web: sub-task added"
+                        } else {
+                            "web: task added"
+                        });
+                    }
+                    AddOutcome::Empty => {
+                        return Err(TaskCommandError::Invalid("task text is empty".into()));
+                    }
+                    AddOutcome::Aborted(Reconcile::Reloaded) => {
+                        return Err(TaskCommandError::Conflict);
+                    }
+                    AddOutcome::Aborted(_) => {
+                        return Err(TaskCommandError::Internal("task file unavailable".into()));
+                    }
+                    AddOutcome::Error(error) => {
+                        if parent_index.is_some_and(|parent| parent >= self.store.tasks().len()) {
+                            return Err(TaskCommandError::NotFound);
+                        }
+                        return Err(TaskCommandError::Invalid(error.to_string()));
+                    }
+                }
+            }
+            TaskOperation::Edit { index, text } => {
+                match self.store.edit_preserving_notes(index, &text) {
+                    EditOutcome::Saved { abs } => {
+                        follow = Some(abs);
+                        flash = Some("web: task saved");
+                    }
+                    EditOutcome::Empty => {
+                        return Err(TaskCommandError::Invalid("task text is empty".into()));
+                    }
+                    EditOutcome::OutOfRange => return Err(TaskCommandError::NotFound),
+                    EditOutcome::Aborted(Reconcile::Reloaded) => {
+                        return Err(TaskCommandError::Conflict);
+                    }
+                    EditOutcome::Aborted(_) => {
+                        return Err(TaskCommandError::Internal("task file unavailable".into()));
+                    }
+                    EditOutcome::TermNotFound => unreachable!("whole-line edit cannot miss a term"),
+                    EditOutcome::Error(error) => {
+                        return Err(TaskCommandError::Invalid(error.to_string()));
+                    }
+                }
+            }
+            TaskOperation::SetCompleted { index, done } => {
+                let Some(task) = self.store.tasks().get(index) else {
+                    return Err(TaskCommandError::NotFound);
+                };
+                if task.done != done {
+                    match self.store.toggle_complete(index) {
+                        CompleteOutcome::Completed { abs }
+                        | CompleteOutcome::Uncompleted { abs } => follow = Some(abs),
+                        CompleteOutcome::CompletedSpawned { next, .. } => follow = Some(next),
+                        CompleteOutcome::OutOfRange => return Err(TaskCommandError::NotFound),
+                        CompleteOutcome::Aborted(Reconcile::Reloaded) => {
+                            return Err(TaskCommandError::Conflict);
+                        }
+                        CompleteOutcome::Aborted(_) => {
+                            return Err(TaskCommandError::Internal("task file unavailable".into()));
+                        }
+                        CompleteOutcome::Error(error) => {
+                            return Err(TaskCommandError::Internal(error.to_string()));
+                        }
+                    }
+                    flash = Some(if done {
+                        "web: task completed"
+                    } else {
+                        "web: task reopened"
+                    });
+                }
+            }
+            TaskOperation::Delete { index } => match self.store.delete(index) {
+                DeleteOutcome::Deleted { abs } => {
+                    follow = Some(abs.min(self.store.tasks().len().saturating_sub(1)));
+                    flash = Some("web: task deleted");
+                }
+                DeleteOutcome::OutOfRange => return Err(TaskCommandError::NotFound),
+                DeleteOutcome::Aborted(Reconcile::Reloaded) => {
+                    return Err(TaskCommandError::Conflict);
+                }
+                DeleteOutcome::Aborted(_) => {
+                    return Err(TaskCommandError::Internal("task file unavailable".into()));
+                }
+                DeleteOutcome::Error(error) => {
+                    return Err(TaskCommandError::Internal(error.to_string()));
+                }
+            },
+            TaskOperation::Indent {
+                index,
+                parent_index,
+            } => match self.store.indent_subtree_under(index, parent_index) {
+                HierarchyOutcome::Changed { abs, .. } => {
+                    follow = Some(abs);
+                    flash = Some("web: task indented");
+                }
+                HierarchyOutcome::Unchanged => {
+                    return Err(TaskCommandError::Invalid(
+                        "task has no previous sibling".into(),
+                    ));
+                }
+                HierarchyOutcome::OutOfRange => return Err(TaskCommandError::NotFound),
+                HierarchyOutcome::Aborted(Reconcile::Reloaded) => {
+                    return Err(TaskCommandError::Conflict);
+                }
+                HierarchyOutcome::Aborted(_) => {
+                    return Err(TaskCommandError::Internal("task file unavailable".into()));
+                }
+                HierarchyOutcome::Error(error) => {
+                    return Err(TaskCommandError::Internal(error.to_string()));
+                }
+            },
+            TaskOperation::Outdent { index } => match self.store.outdent_subtree(index) {
+                HierarchyOutcome::Changed { abs, .. } => {
+                    follow = Some(abs);
+                    flash = Some("web: task outdented");
+                }
+                HierarchyOutcome::Unchanged => {
+                    return Err(TaskCommandError::Invalid(
+                        "task is already at the root".into(),
+                    ));
+                }
+                HierarchyOutcome::OutOfRange => return Err(TaskCommandError::NotFound),
+                HierarchyOutcome::Aborted(Reconcile::Reloaded) => {
+                    return Err(TaskCommandError::Conflict);
+                }
+                HierarchyOutcome::Aborted(_) => {
+                    return Err(TaskCommandError::Internal("task file unavailable".into()));
+                }
+                HierarchyOutcome::Error(error) => {
+                    return Err(TaskCommandError::Internal(error.to_string()));
+                }
+            },
+        }
+
+        if let Some(abs) = follow {
+            // Browser writes can land while the terminal is holding a Visual
+            // selection. Even when this particular operation only edits a
+            // line, its absolute index came from another snapshot; discard
+            // the terminal selection before either side can reuse stale
+            // indices after a structural browser mutation.
+            self.after_structural_mutation(Some(abs));
+        }
+        if let Some(message) = flash {
+            self.flash(message);
+        }
+        Ok(self.task_snapshot())
+    }
+
+    fn task_revision(&self) -> String {
+        // Deterministic FNV-1a over exactly what is serialized to todo.txt.
+        let mut hash = 0xcbf29ce484222325u64;
+        for byte in crate::todo::serialize(self.store.tasks()).bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        format!("{hash:016x}")
+    }
+
+    fn task_snapshot(&self) -> serve::tasks::TaskSnapshot {
+        let tasks = self
+            .store
+            .tasks()
+            .iter()
+            .enumerate()
+            .map(|(index, task)| serve::tasks::TaskView {
+                index,
+                raw: task.editable_raw(),
+                depth: task.depth,
+                done: task.done,
+                contexts: task.contexts.clone(),
+            })
+            .collect();
+        let inbox = std::fs::read_to_string(crate::inbox::path_for(self.store.file_path()))
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_string)
+            .collect();
+        let combos = ContextGroup::all()
+            .iter()
+            .map(|group| serve::tasks::ComboView {
+                id: group.slug().to_string(),
+                name: group.label().to_string(),
+            })
+            .collect();
+        serve::tasks::TaskSnapshot {
+            revision: self.task_revision(),
+            tasks,
+            inbox,
+            combos,
+        }
     }
 
     /// Install the receiver from [`update::spawn_check`](crate::update::spawn_check).
@@ -516,14 +804,6 @@ impl App {
         self.site_sync.is_some()
     }
 
-    pub fn mouse_capture_enabled(&self) -> bool {
-        self.mouse_capture
-    }
-
-    pub fn set_mouse_capture_enabled(&mut self, enabled: bool) {
-        self.mouse_capture = enabled;
-    }
-
     /// Returns the latest known release tag *if* it is strictly newer than
     /// the running binary. The status bar uses this to decide whether to
     /// draw an "update available" hint.
@@ -633,13 +913,7 @@ impl App {
     /// Apply a freshly loaded config without disturbing task state, active
     /// filters, or local integrations that are already running.
     pub fn reload_config(&mut self, new_cfg: Config) {
-        self.notes_dir = note::notes_dir_from_config(new_cfg.notes_dir.as_deref());
         self.prefs = Prefs::from_config(new_cfg.clone());
-        if !self.prefs.ai_project.enabled {
-            self.ai_project_jobs.clear();
-            self.ai_project_batch = None;
-            self.ai_portfolio_refresh = None;
-        }
         self.saved_filters = new_cfg
             .filters
             .iter()
@@ -697,32 +971,9 @@ impl App {
         self.store.tasks()
     }
 
-    /// Read-only view of the archived (`done.txt`) tasks.
-    pub fn archive(&self) -> &Archive {
-        self.store.archive()
-    }
-
     /// The cached "today" (ISO `YYYY-MM-DD`) the store resolves dates against.
     pub fn today(&self) -> &str {
         self.store.today()
-    }
-
-    pub fn notes_dir(&self) -> &PathBuf {
-        &self.notes_dir
-    }
-
-    pub fn queue_editor_path(&mut self, path: PathBuf) {
-        self.pending_editor_path = Some(path);
-    }
-
-    pub fn take_pending_editor_path(&mut self) -> Option<PathBuf> {
-        self.pending_editor_path.take()
-    }
-
-    /// True when at least one task is marked done. Used by the binary to
-    /// decide whether `A` archives or just toggles the archive view.
-    pub fn has_completed_tasks(&self) -> bool {
-        self.store.has_completed()
     }
 
     /// Cloned `raw` for the task at `abs`, or `None` if out of range.
@@ -732,60 +983,28 @@ impl App {
         self.store.task_raw(abs)
     }
 
-    /// Task under the cursor, resolved against the active view's source:
-    /// `archive.tasks()` in Archive view, `tasks` otherwise.
+    pub fn task_editable_raw(&self, abs: usize) -> Option<String> {
+        self.store.task_editable_raw(abs)
+    }
+
+    pub fn task_editor_raw(&self, abs: usize) -> Option<String> {
+        self.store.task_editor_raw(abs)
+    }
+
+    /// Task under the cursor.
     pub fn cur_task(&self) -> Option<&Task> {
         let i = self.cur_abs()?;
-        match self.view {
-            View::Archive => self.store.archive().tasks().get(i),
-            _ => self.store.tasks().get(i),
-        }
+        self.store.tasks().get(i)
     }
 
-    /// Pump archive state (startup loader + external `done.txt` edits). Returns
-    /// true when the visible archive changed, so the caller redraws. Refreshes
-    /// the visible cache when the Archive view is active.
-    pub fn poll_archive(&mut self) -> bool {
-        let changed = self.store.poll_archive();
-        if changed && matches!(self.view, View::Archive) {
-            self.recompute_visible();
-            self.clamp_cursor();
-        }
-        changed
-    }
-
-    /// Index of the task under the cursor *into `self.tasks`*. Returns `None`
-    /// in Archive view because the cursor there points into `archive.tasks()`.
-    /// Use this — not `cur_abs()` — for any write that mutates `self.tasks`.
+    /// Index of the task under the cursor into `self.tasks`.
     pub fn cur_task_index_in_tasks(&self) -> Option<usize> {
-        if matches!(self.view, View::Archive) {
-            return None;
-        }
         self.cur_abs()
     }
 
     /// Read-only view of the active filter.
     pub fn filter(&self) -> &Filter {
         &self.filter
-    }
-
-    /// Active top-level view (List/Archive).
-    pub fn view(&self) -> View {
-        self.view
-    }
-
-    /// Switch top-level view. Recomputes the cache so the next frame reflects
-    /// the change, snapshots the outgoing view's cursor, and restores the
-    /// incoming view's saved cursor (clamped to the new visible length).
-    pub fn set_view(&mut self, view: View) {
-        if self.view == view {
-            return;
-        }
-        self.view_cursor[self.view.idx()] = self.cursor;
-        self.view = view;
-        self.recompute_visible();
-        self.cursor = self.view_cursor[view.idx()];
-        self.clamp_cursor();
     }
 
     /// Set the search-filter text. Cursor resets and the cache is recomputed.
@@ -802,13 +1021,6 @@ impl App {
             return;
         }
         self.filter.search.clear();
-        self.cursor = 0;
-        self.recompute_visible();
-    }
-
-    /// Set or clear the active project filter. `None` removes it.
-    pub fn set_project_filter(&mut self, project: Option<String>) {
-        self.filter.project = project;
         self.cursor = 0;
         self.recompute_visible();
     }
@@ -844,7 +1056,7 @@ impl App {
         }
     }
 
-    /// Drop every filter component (project + context + search).
+    /// Drop every filter component (context + combo + search).
     pub fn clear_filter(&mut self) {
         if !self.filter.has_any() {
             return;
@@ -863,15 +1075,68 @@ impl App {
         self.follow_cursor(follow_abs);
     }
 
+    /// Drop the absolute task indices held by Visual mode. Structural store
+    /// mutations can insert, remove, or reorder tasks, so retaining this set
+    /// could make the next bulk action target entirely different rows.
+    pub(crate) fn clear_visual_selection(&mut self) {
+        self.selection.clear();
+    }
+
+    /// Refresh after a mutation that may change absolute task indices.
+    /// Keeping selection invalidation beside the cache rebuild makes it hard
+    /// for a new structural App wrapper to update one without the other.
+    pub(crate) fn after_structural_mutation(&mut self, follow_abs: Option<usize>) {
+        self.pending_nest = None;
+        self.clear_visual_selection();
+        self.recompute_visible();
+        if let Some(abs) = follow_abs {
+            self.follow_cursor(abs);
+        } else {
+            self.clamp_cursor();
+        }
+    }
+
+    /// Follow a task created from the TUI even when the active combo,
+    /// context, search, or visibility preferences would otherwise hide it.
+    /// Only fall back to the unfiltered list when necessary, so captures that
+    /// already belong in the current view do not disturb the user's place.
+    pub(crate) fn after_new_task(&mut self, follow_abs: usize) {
+        self.pending_nest = None;
+        self.clear_visual_selection();
+        self.recompute_visible();
+        if !self.visible_cache.contains(&follow_abs) {
+            self.filter.clear();
+            self.recompute_visible();
+        }
+        if !self.visible_cache.contains(&follow_abs) {
+            self.prefs.show_done = true;
+            self.prefs.show_future = true;
+            self.recompute_visible();
+        }
+        self.follow_cursor(follow_abs);
+    }
+
     /// Handle a store reconcile that reloaded the file from disk: reset
     /// transient input state and refresh the view, matching the old
     /// `apply_external_state` behavior.
     pub(crate) fn on_reload(&mut self) {
-        self.selection.clear();
-        self.selection.exit_edit();
+        let canceled_insert = self.mode == Mode::Insert;
+        let canceled_nest = self.pending_nest.take().is_some();
+        self.clear_visual_selection();
+        self.finish_task_edit();
+        if canceled_insert || canceled_nest {
+            self.cancel_task_draft();
+            self.mode = Mode::Normal;
+        }
         self.recompute_visible();
         self.clamp_cursor();
-        self.flash("file changed on disk — reloaded");
+        self.flash(if canceled_insert {
+            "file changed on disk — reloaded; edit canceled"
+        } else if canceled_nest {
+            "file changed on disk — reloaded; move canceled"
+        } else {
+            "file changed on disk — reloaded"
+        });
     }
 
     /// Map a store reconcile result to the matching flash + view refresh for a
@@ -888,54 +1153,25 @@ impl App {
     /// the wording the inline drain used to emit, and refresh the view when
     /// tasks were merged.
     pub(crate) fn apply_drain(&mut self, report: DrainReport) {
-        let mut ai_started = 0usize;
-        let mut ai_error = None;
         if report.merged > 0 {
-            let first = self.store.tasks().len().saturating_sub(report.merged);
-            for abs in first..self.store.tasks().len() {
-                match self.start_ai_project_for(abs) {
-                    Ok(true) => ai_started += 1,
-                    Ok(false) => {}
-                    Err(error) if ai_error.is_none() => ai_error = Some(error),
-                    Err(_) => {}
-                }
-            }
-            self.recompute_visible();
-            self.clamp_cursor();
+            self.after_structural_mutation(None);
         }
         if let Some(err) = report.error {
             self.flash(err);
         } else if report.merged > 0 {
             if report.skipped > 0 {
                 self.flash(format!(
-                    "merged {} from inbox ({} skipped){}",
-                    report.merged,
-                    report.skipped,
-                    if ai_started > 0 {
-                        "; AI categorizing"
-                    } else {
-                        ""
-                    }
+                    "merged {} from inbox ({} skipped)",
+                    report.merged, report.skipped
                 ));
             } else {
-                self.flash(format!(
-                    "merged {} from inbox{}",
-                    report.merged,
-                    if ai_started > 0 {
-                        "; AI categorizing"
-                    } else {
-                        ""
-                    }
-                ));
+                self.flash(format!("merged {} from inbox", report.merged));
             }
         } else if report.skipped > 0 {
             self.flash(format!(
                 "inbox: {} unparseable, nothing merged",
                 report.skipped
             ));
-        }
-        if let Some(error) = ai_error {
-            self.flash(error);
         }
     }
 
@@ -992,6 +1228,230 @@ mod tests {
 
         assert!(app.task_has_current_gcal_event_at(0, dt("2026-05-06 09:15")));
     }
+
+    #[test]
+    fn task_command_pump_returns_snapshots_and_applies_subtasks() {
+        use crate::serve::tasks::{TaskCommand, TaskOperation, command_channel};
+
+        let mut app = build_app("Parent @Paul\nNext\n");
+        let (commands, receiver) = command_channel();
+        app.task_commands = Some(receiver);
+
+        let (reply, response) = std::sync::mpsc::sync_channel(1);
+        commands
+            .send(TaskCommand {
+                expected_revision: None,
+                operation: TaskOperation::Snapshot,
+                reply,
+            })
+            .unwrap();
+        assert!(!app.poll_task_commands());
+        let initial = response.recv().unwrap().unwrap();
+        assert_eq!(initial.tasks.len(), 2);
+        assert_eq!(initial.combos[0].id, "work");
+        assert_eq!(initial.combos[0].name, "Work");
+        app.selection.toggle(1);
+        app.mode = Mode::Visual;
+
+        let (reply, response) = std::sync::mpsc::sync_channel(1);
+        commands
+            .send(TaskCommand {
+                expected_revision: Some(initial.revision),
+                operation: TaskOperation::Add {
+                    text: "Child".into(),
+                    parent_index: Some(0),
+                },
+                reply,
+            })
+            .unwrap();
+        assert!(app.poll_task_commands());
+        let updated = response.recv().unwrap().unwrap();
+        assert_eq!(updated.tasks.len(), 3);
+        assert_eq!(updated.tasks[1].depth, 1);
+        assert_eq!(updated.tasks[1].contexts, vec!["Paul"]);
+        assert!(!updated.tasks[1].raw.contains("modified:"));
+        assert!(app.tasks()[1].modified_date.is_none());
+        assert_eq!(app.tasks()[1].inferred_modified_date(), Some("2026-05-06"));
+        assert!(app.selection.is_empty());
+        assert_eq!(app.flash_active(), Some("web: sub-task added"));
+    }
+
+    #[test]
+    fn browser_indent_honors_explicit_visible_sibling_over_hidden_file_neighbor() {
+        use crate::serve::tasks::TaskOperation;
+
+        // Under an @Paul browser filter, A and C are visible while B is hidden.
+        // The API must carry A's explicit index rather than letting Store infer
+        // the immediately preceding file sibling B.
+        let mut app = build_app("A @Paul\nB @Other\nC @Paul\n");
+        let revision = app.task_revision();
+        let snapshot = app
+            .apply_task_command(
+                Some(revision),
+                TaskOperation::Indent {
+                    index: 2,
+                    parent_index: 0,
+                },
+            )
+            .unwrap();
+
+        let shape = snapshot
+            .tasks
+            .iter()
+            .map(|task| (task.raw.as_str(), task.depth))
+            .collect::<Vec<_>>();
+        assert_eq!(shape, vec![("A @Paul", 0), ("C @Paul", 1), ("B @Other", 0)]);
+    }
+
+    #[test]
+    fn browser_capture_matches_tui_context_defaults_and_nl_overrides() {
+        use crate::serve::tasks::{TaskCommandError, TaskOperation};
+
+        let mut app = build_app("Parent @Paul\nContextless parent\n");
+
+        let revision = app.task_revision();
+        let snapshot = app
+            .apply_task_command(
+                Some(revision),
+                TaskOperation::Add {
+                    text: "Browser root".into(),
+                    parent_index: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(snapshot.tasks.last().unwrap().contexts, vec!["Paul"]);
+
+        let snapshot = app
+            .apply_task_command(
+                Some(snapshot.revision),
+                TaskOperation::Add {
+                    text: "Contextless child".into(),
+                    parent_index: Some(1),
+                },
+            )
+            .unwrap();
+        assert_eq!(snapshot.tasks[2].depth, 1);
+        assert_eq!(snapshot.tasks[2].contexts, vec!["Paul"]);
+
+        let snapshot = app
+            .apply_task_command(
+                Some(snapshot.revision),
+                TaskOperation::Add {
+                    text: "Send update tomorrow context Tanishq".into(),
+                    parent_index: Some(0),
+                },
+            )
+            .unwrap();
+        assert_eq!(snapshot.tasks[1].depth, 1);
+        assert_eq!(snapshot.tasks[1].contexts, vec!["Tanishq"]);
+        assert!(snapshot.tasks[1].raw.contains("due:"));
+
+        let before = snapshot.tasks.len();
+        let result = app.apply_task_command(
+            Some(snapshot.revision),
+            TaskOperation::Add {
+                text: "context Tanishq".into(),
+                parent_index: None,
+            },
+        );
+        assert!(matches!(result, Err(TaskCommandError::Invalid(_))));
+        assert_eq!(app.tasks().len(), before);
+    }
+
+    #[test]
+    fn browser_snapshot_hides_notes_and_browser_edit_preserves_them() {
+        use crate::serve::tasks::TaskOperation;
+
+        let mut app = build_app(concat!(
+            r#"2026-05-01 Draft @Paul notes:"Private Mayo details""#,
+            "\n"
+        ));
+        let snapshot = app.task_snapshot();
+        assert_eq!(snapshot.tasks[0].raw, "2026-05-01 Draft @Paul");
+        assert!(!snapshot.tasks[0].raw.contains("Mayo"));
+
+        let snapshot = app
+            .apply_task_command(
+                Some(snapshot.revision),
+                TaskOperation::Edit {
+                    index: 0,
+                    text: "2026-05-01 Revised @Paul".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(snapshot.tasks[0].raw, "2026-05-01 Revised @Paul");
+        assert_eq!(
+            app.tasks()[0].notes.as_deref(),
+            Some("Private Mayo details")
+        );
+    }
+
+    #[test]
+    fn external_reload_cancels_stale_edit_draft() {
+        let mut app = build_app("Original\nOther\n");
+        app.selection.enter_edit(0);
+        app.draft_set("Stale replacement".into());
+        app.mode = Mode::Insert;
+        std::fs::write(&app.file_path, "Fresh first\nFresh second\n").unwrap();
+
+        assert!(!app.check_external_changes());
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.selection.editing().is_none());
+        assert!(app.draft.text().is_empty());
+        assert_eq!(app.draft_parent(), None);
+        assert_eq!(
+            app.flash_active(),
+            Some("file changed on disk — reloaded; edit canceled")
+        );
+        assert_eq!(app.tasks()[0].raw, "Fresh first");
+    }
+
+    #[test]
+    fn external_reload_cancels_stale_subtask_draft() {
+        let mut app = build_app("Original parent\nOther\n");
+        app.selection.toggle(1);
+        app.begin_subtask_draft(0);
+        app.draft_set("Stale child".into());
+        app.mode = Mode::Insert;
+        std::fs::write(&app.file_path, "Replacement parent\nOther\n").unwrap();
+
+        assert!(!app.check_external_changes());
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.draft.text().is_empty());
+        assert_eq!(app.draft_parent(), None);
+        assert!(app.selection.is_empty());
+        assert_eq!(
+            app.flash_active(),
+            Some("file changed on disk — reloaded; edit canceled")
+        );
+        assert_eq!(app.tasks().len(), 2);
+    }
+
+    #[test]
+    fn external_reload_cancels_a_pending_parent_choice() {
+        let mut app = build_app("Moving\nOther\n");
+        app.indent_task(0);
+        assert_eq!(app.pending_nest_source(), Some(0));
+        std::fs::write(&app.file_path, "Fresh first\nFresh second\n").unwrap();
+
+        assert!(!app.check_external_changes());
+        assert_eq!(app.pending_nest_source(), None);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.flash_active(),
+            Some("file changed on disk — reloaded; move canceled")
+        );
+        assert_eq!(app.tasks()[0].raw, "Fresh first");
+    }
+}
+
+fn has_context_token(text: &str) -> bool {
+    crate::todo::tokens(text).into_iter().any(|token| {
+        token
+            .raw
+            .strip_prefix('@')
+            .is_some_and(|context| !context.is_empty())
+    })
 }
 
 pub enum GcalTodayStatus<'a> {

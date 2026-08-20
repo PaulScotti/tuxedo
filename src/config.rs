@@ -9,7 +9,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io;
+use std::io::{self, Write as IoWrite};
 use std::path::{Path, PathBuf};
 
 use crate::app::{Density, Sort, WeekStart};
@@ -25,12 +25,12 @@ pub struct Config {
     pub show_status_bar: Option<bool>,
     pub show_done: Option<bool>,
     pub show_future: Option<bool>,
-    /// 64-character lowercase-hex token gating the in-TUI capture server.
+    /// 64-character lowercase-hex token gating the browser task workspace.
     /// Persisted across sessions so phone bookmarks survive a relaunch.
     /// Stored on disk; only meaningful for LAN access, but flagged here
     /// so readers can decide whether to scrub it from shared dotfiles.
     pub share_token: Option<String>,
-    /// Port the capture server binds to on first `s` press. Persisted
+    /// Port the task workspace binds to on first `s` press. Persisted
     /// so the same QR survives across sessions. If the port is taken on
     /// a future launch, the server falls back to an OS-assigned port
     /// and rewrites this field.
@@ -40,27 +40,12 @@ pub struct Config {
     /// The query is a `/` task-search string (case-insensitive contiguous
     /// term match on the task body); see `App::save_current_filter_as`.
     pub filters: Vec<(String, String)>,
-    /// Root for relative `note:path` attachments and generated task notes.
-    /// Falls back to `NOTES_DIR`, then `~/notes` when unset.
-    pub notes_dir: Option<String>,
     /// Metadata keys whose `key:value` tokens are omitted from rendered
-    /// task rows (list + archive). The line is stored on disk untouched;
+    /// task rows. The line is stored on disk untouched;
     /// this only affects display. Serialized as `hide_keys = a, b, c`.
     pub hidden_keys: Vec<String>,
     /// First weekday used by the TUI calendar and due-date buckets.
     pub week_start: Option<WeekStart>,
-    /// Automatically assign a `+project` to new projectless tasks using the
-    /// OpenAI Responses API. The API key is read from `OPENAI_API_KEY`, never
-    /// from this file.
-    pub ai_project: Option<bool>,
-    /// OpenAI model used for project classification.
-    pub ai_project_model: Option<String>,
-    /// Whether the classifier may create a project name when no existing
-    /// project is a good semantic fit.
-    pub ai_project_allow_new: Option<bool>,
-    /// Optional user-authored guidance about organizations, initiatives, and
-    /// naming conventions. Sent as taxonomy guidance, never as task text.
-    pub ai_project_context: Option<String>,
 }
 
 impl Config {
@@ -100,7 +85,10 @@ impl Config {
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
         let body = serialize(self);
         if path.is_symlink() {
-            return fs::write(path, body);
+            // Preserve an explicitly configured symlink. This cannot use the
+            // rename path below without replacing the link itself, so update
+            // its target in place while still creating/chmodding it private.
+            return write_private(path, body.as_bytes(), false);
         }
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -117,8 +105,11 @@ impl Config {
             .parent()
             .map(|p| p.join(&tmp_name))
             .unwrap_or_else(|| PathBuf::from(&tmp_name));
-        fs::write(&tmp, body)?;
-        fs::rename(&tmp, path)?;
+        write_private(&tmp, body.as_bytes(), true)?;
+        if let Err(error) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -141,6 +132,35 @@ impl Config {
     pub fn path_in(xdg_base: &Path) -> PathBuf {
         xdg_base.join("tuxedo").join("config.toml")
     }
+}
+
+/// Write `body` without ever creating a broadly readable config file.
+///
+/// `create_new` protects the predictable atomic-save temp path from being a
+/// pre-existing file or symlink. On Unix, `mode(0o600)` covers creation and
+/// `set_permissions` also tightens an existing symlink target before writing.
+fn write_private(path: &Path, body: &[u8], create_new: bool) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true);
+    if create_new {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(body)
 }
 
 fn parse(s: &str) -> Config {
@@ -166,11 +186,6 @@ fn parse(s: &str) -> Config {
             "show_done" => c.show_done = parse_bool(v),
             "show_future" => c.show_future = parse_bool(v),
             "week_start" => c.week_start = v.parse().ok(),
-            "ai_project" => c.ai_project = parse_bool(v),
-            "ai_project_model" => c.ai_project_model = Some(v.to_string()),
-            "ai_project_allow_new" => c.ai_project_allow_new = parse_bool(v),
-            "ai_project_context" => c.ai_project_context = Some(v.to_string()),
-            "notes_dir" if !v.trim().is_empty() => c.notes_dir = Some(v.to_string()),
             // Reject anything that isn't a valid hex token so we don't
             // carry forward a corrupt value that the server would later
             // refuse to compare against.
@@ -243,21 +258,6 @@ fn serialize(c: &Config) -> String {
     if let Some(v) = c.week_start {
         let _ = writeln!(out, "week_start = {v}");
     }
-    if let Some(v) = c.ai_project {
-        let _ = writeln!(out, "ai_project = {v}");
-    }
-    if let Some(v) = &c.ai_project_model {
-        let _ = writeln!(out, "ai_project_model = {v}");
-    }
-    if let Some(v) = c.ai_project_allow_new {
-        let _ = writeln!(out, "ai_project_allow_new = {v}");
-    }
-    if let Some(v) = &c.ai_project_context {
-        let _ = writeln!(out, "ai_project_context = {v}");
-    }
-    if let Some(v) = &c.notes_dir {
-        let _ = writeln!(out, "notes_dir = {v}");
-    }
     if let Some(v) = &c.share_token {
         let _ = writeln!(out, "share_token = {v}");
     }
@@ -294,6 +294,16 @@ fn parse_bool(s: &str) -> Option<bool> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn file_mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .expect("read config metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
     #[test]
     fn round_trips() {
         let c = Config {
@@ -314,11 +324,6 @@ mod tests {
             ],
             hidden_keys: vec!["uid".into(), "sync".into()],
             week_start: Some(WeekStart::Monday),
-            ai_project: Some(true),
-            ai_project_model: Some("gpt-5.6-terra".into()),
-            ai_project_allow_new: Some(false),
-            ai_project_context: Some("Prefer concrete initiatives over Misc".into()),
-            notes_dir: Some("~/notes".into()),
         };
         let s = serialize(&c);
         let parsed = parse(&s);
@@ -473,11 +478,6 @@ mod tests {
             filters: vec![("errand".into(), "@errand".into())],
             hidden_keys: vec!["uid".into()],
             week_start: Some(WeekStart::Sunday),
-            ai_project: Some(true),
-            ai_project_model: Some("gpt-5.6-terra".into()),
-            ai_project_allow_new: Some(true),
-            ai_project_context: Some("Paul leads Sophont and MedARC".into()),
-            notes_dir: Some("/tmp/notes".into()),
         };
         written.save_to(&path).expect("save should succeed");
         assert!(path.exists());
@@ -488,8 +488,58 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn save_creates_config_with_private_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "tuxedo-config-private-new-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+
+        Config {
+            share_token: Some("a".repeat(64)),
+            ..Config::default()
+        }
+        .save_to(&path)
+        .expect("save new private config");
+
+        assert_eq!(file_mode(&path), 0o600);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_replacement_resets_permissions_to_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tuxedo-config-private-replacement-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create replacement test directory");
+        let path = dir.join("config.toml");
+        fs::write(&path, "# old\n").expect("seed existing config");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+            .expect("make existing config broadly readable");
+
+        Config {
+            share_token: Some("b".repeat(64)),
+            ..Config::default()
+        }
+        .save_to(&path)
+        .expect("replace config privately");
+
+        assert_eq!(file_mode(&path), 0o600);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn save_preserves_symlinked_config() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{PermissionsExt, symlink};
 
         let dir = std::env::temp_dir().join(format!(
             "tuxedo-config-symlink-{}-{:?}",
@@ -501,6 +551,8 @@ mod tests {
         let target = dir.join("real.toml");
         let link = dir.join("config.toml");
         fs::write(&target, "# old\n").expect("seed symlink target");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644))
+            .expect("make symlink target broadly readable");
         symlink(&target, &link).expect("create config symlink");
 
         let config = Config {
@@ -511,6 +563,7 @@ mod tests {
 
         assert!(link.is_symlink());
         assert_eq!(Config::load_from(&target), config);
+        assert_eq!(file_mode(&target), 0o600);
         let _ = fs::remove_dir_all(dir);
     }
 }

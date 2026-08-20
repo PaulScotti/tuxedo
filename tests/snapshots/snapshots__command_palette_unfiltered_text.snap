@@ -2,35 +2,35 @@
 source: tests/snapshots.rs
 expression: buffer_to_text(&buf)
 ---
- FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  18 tas DETAIL                           
+ FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  20 tas DETAIL                           
                                                                                                     
- PROJECTS                  (2)  PRIORITY A  ────────────────────── priority  (A)                    
-   +work             4      1 ▸ (A) Finish Q2 board deck +work @la created   2026-05-01             
-   +health           3      2   (A) Call dentist to reschedule cle due       2026-05-06  today      
-   +finance          2     (3)  PRIORITY B  ────────────────────── projects  +work                  
-   +home            ┌ tuxedo · command ────────────────────────────────────────┐ptop                
-   +learning        │ > █                                                      │                    
-   +personal        │──────────────────────────────────────────────────────────│                    
-   +travel          │ ▶ new task                                             n │                    
-                    │   edit current task (normal mode)                      e │1 Finish Q2 board   
- COMBOS             │   edit current task (insert mode)                      i │aptop               
-   Paul+Personal    │   toggle complete                                      x │6                   
-   Employees        │   delete task                                         dd │                    
-   C-Suite          │   cycle priority                                       p │                    
-   No Context       │   add project to current task                          + │                    
-                    │   AI organize projectless tasks                          │                    
- CONTEXTS           │   AI refresh project portfolio                           │                    
-   @errands         │   open active project dashboard                    Enter │ed                  
-   @home            │   add or remove context on current task                c │                    
-   @laptop          │   copy line to clipboard                              yy │                    
-   @phone           │   copy body to clipboard                              yb │                    
-                    │   open task note                                       o │                    
-                    │   create or open task note                             O │                    
+ COMBOS                    (4)  PRIORITY A  ────────────────────── priority  (A)                    
+   Work             19      1 ▾ ▸ (A) Finish Q2 board deck @laptop created   2026-05-01             
+   Paul+Personal     0      2    ↳       Refresh operating metrics last modified  2026-05-01        
+   Employees        18      3    ↳       Tighten the product narra due       2026-05-06  today      
+   C-Suite          ┌ tuxedo · command ────────────────────────────────────────┐ptop                
+   No Context       │ > █                                                      │                    
+                    │──────────────────────────────────────────────────────────│                    
+ CONTEXTS           │ ▶ new task                                             n │                    
+   @laptop          │   edit current task                                Enter │1 Finish Q2 board   
+   @errands         │   new sub-task                                         N │due:2026-05-06      
+   @home            │   move subtree beneath selected task                 Tab │                    
+   @phone           │   outdent task subtree                         Shift-Tab │                    
+                    │   toggle complete                                      x │                    
+                    │   delete task                                   dd / Del │                    
+                    │   cycle priority                                       p │                    
+                    │   toggle pending                                       P │                    
+                    │   toggle waiting                                       W │ed                  
+                    │   add or remove context on current task                  │                    
+                    │   copy line to clipboard                                 │                    
+                    │   copy task text to clipboard                          c │                    
+                    │   undo                                                 u │                    
+                    │   cursor down                                      j / ↓ │                    
                     │  ↑↓ / Ctrl-N/P navigate · Enter run · Esc cancel         │                    
                     └──────────────────────────────────────────────────────────┘                    
+                           20   ✓     Renew domain registration @l                                  
                                                                                                     
                                                                                                     
                                                                                                     
                                                                                                     
-                                                                                                    
- COMMAND   type to filter · Enter run · Esc cancel           18 open · 2026-05-06 · tuxedo 2026.7.1
+ COMMAND   type to filter · Enter run · Esc cancel           20 open · 2026-05-06 · tuxedo 2026.7.2

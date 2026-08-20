@@ -395,7 +395,7 @@ mod tests {
             begin_add = "N"
             open_command_palette = "Ctrl-P"
             half_page_down = "Page-Down"
-            toggle_mouse_capture = "Backslash"
+            indent_task = "Tab"
             "#,
         );
         let mut chord = Chord::default();
@@ -431,8 +431,8 @@ mod tests {
             Some(ResolvedKey::Action(Action::HalfPageDown))
         );
         assert_eq!(
-            bindings.resolve_normal(key('\\'), &mut chord),
-            Some(ResolvedKey::Action(Action::ToggleMouseCapture))
+            bindings.resolve_normal(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut chord,),
+            Some(ResolvedKey::Action(Action::IndentTask))
         );
     }
 

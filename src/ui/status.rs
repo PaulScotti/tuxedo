@@ -4,72 +4,64 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::app::{App, DialogInputMode, Mode, View};
+use crate::app::{App, Mode};
 use crate::ui::dialog::draft_cursor_spans;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme();
     let mut mode_label: std::borrow::Cow<'static, str> = match app.mode {
         Mode::Normal => "NORMAL".into(),
-        Mode::Insert => match app.draft.input_mode() {
-            DialogInputMode::Normal => "NORMAL",
-            DialogInputMode::Insert => "INSERT",
-        }
-        .into(),
+        Mode::Insert if app.selection.editing().is_some() => "EDIT".into(),
+        Mode::Insert if app.draft_parent().is_some() => "NEW SUB-TASK".into(),
+        Mode::Insert => "NEW TASK".into(),
         Mode::Search => "SEARCH".into(),
-        Mode::Visual => "VISUAL".into(),
+        Mode::Visual => "SELECT".into(),
         Mode::Help => "HELP".into(),
         Mode::Settings => "SETTINGS".into(),
-        Mode::PromptProject => "PROJECT".into(),
         Mode::PromptContext => "CONTEXT".into(),
-        Mode::PickProject => "PICK +PROJECT".into(),
         Mode::PickContext => "PICK @CONTEXT".into(),
         Mode::PickSavedFilter => "PICK FILTER".into(),
         Mode::PromptSaveFilter => "SAVE FILTER".into(),
         Mode::CommandPalette => "COMMAND".into(),
         Mode::Share => "SHARE".into(),
         Mode::PickTheme => "PICK THEME".into(),
-        Mode::ProjectDashboard => "PROJECT".into(),
-        Mode::ProjectEdit => "PROJECT EDIT".into(),
         Mode::Welcome => "WELCOME".into(),
     };
-    if matches!(app.view, View::Archive) {
-        mode_label = "ARCHIVE".into();
+    if app.pending_nest_source().is_some() {
+        mode_label = "MOVE".into();
     }
     if let Some(f) = app.flash_active() {
         mode_label = format!("{mode_label} · {f}").into();
     }
 
-    let hint = match app.mode {
-        Mode::Insert => match app.draft.input_mode() {
-            DialogInputMode::Normal => {
-                "h/l navigate · w/b/e word · i/a insert · Enter save · Esc cancel"
+    let hint = if app.pending_nest_source().is_some() {
+        "click parent · ↑↓ choose · Enter confirm · Esc cancel"
+    } else {
+        match app.mode {
+            Mode::Insert if app.selection.editing().is_some() => {
+                "Tab task/notes · click/arrows caret · Enter save · Esc cancel"
             }
-            DialogInputMode::Insert => "Enter save · Esc normal",
-        },
-        Mode::Visual => "space toggle · x complete · dd delete · Esc cancel",
-        Mode::Help => "? close help",
-        Mode::Settings => "Esc back",
-        Mode::PromptProject => "type +project name · Enter save · Esc cancel",
-        Mode::PromptContext => "type @context name · Enter toggle · Esc cancel",
-        Mode::PickProject => "j/k or ↑↓ cycle projects · Enter keep · Esc clear",
-        Mode::PickContext => "j/k or ↑↓ cycle contexts · Enter keep · Esc clear",
-        Mode::PickSavedFilter => "j/k or ↑↓ cycle filters · Enter keep · Esc revert",
-        Mode::PromptSaveFilter => "type a filter name · Enter save · Esc cancel",
-        Mode::CommandPalette => "type to filter · Enter run · Esc cancel",
-        Mode::Share => "scan the QR · any key dismisses",
-        Mode::ProjectDashboard => "j/k · e/s/d · a/x node · A/X project · </> deps",
-        Mode::ProjectEdit => "Enter save · Esc cancel",
-        Mode::Welcome => "c create ./todo.txt · s open sample · q quit",
-        _ => "j/k · n new · r reschedule · x done · / search · ? help · u undo · q quit",
+            Mode::Insert => {
+                "Tab task/notes/done · click or arrows caret · Enter save/toggle · Esc cancel"
+            }
+            Mode::Visual => "click/Space select · x complete · dd delete · Esc cancel",
+            Mode::Help => "? close help",
+            Mode::Settings => "Esc back",
+            Mode::PromptContext => "type @context name · Enter toggle · Esc cancel",
+            Mode::PickContext => "j/k or ↑↓ cycle contexts · Enter keep · Esc clear",
+            Mode::PickSavedFilter => "j/k or ↑↓ cycle filters · Enter keep · Esc revert",
+            Mode::PromptSaveFilter => "type a filter name · Enter save · Esc cancel",
+            Mode::CommandPalette => "type to filter · Enter run · Esc cancel",
+            Mode::Share => "scan the QR · any key dismisses",
+            Mode::Welcome => "c create ./todo.txt · s open sample · q quit",
+            _ => {
+                "↑↓ select · Enter edit · c copy · n new · N child · Tab move · x done · dd delete · / search"
+            }
+        }
     };
 
     let mut right_parts = Vec::new();
-    if matches!(app.view, View::Archive) {
-        right_parts.push(format!("{} archived", app.archive().len()));
-    } else {
-        right_parts.push(format!("{} open", app.visible_indices().len()));
-    }
+    right_parts.push(format!("{} open", app.visible_indices().len()));
     if !app.selection.is_empty() {
         right_parts.push(format!("{} selected", app.selection.len()));
     }
@@ -86,12 +78,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let site_suffix = app
         .site_sync_running()
         .then(|| " · tasks site syncing".to_string());
-    let mouse_suffix = app
-        .mouse_capture_enabled()
-        .then(|| " · mouse capture".to_string());
     let right_text = right_parts.join(" · ");
 
-    // Append a chord indicator (e.g. " g…") so two-key sequences like gg/dd/fp
+    // Append a chord indicator (e.g. " d…") so two-key sequences give
     // give visible feedback on the first press. Only shown while armed.
     let chord_suffix = app
         .chord
@@ -113,11 +102,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         .as_deref()
         .map(|s| s.chars().count() as u16)
         .unwrap_or(0);
-    let mouse_w = mouse_suffix
-        .as_deref()
-        .map(|s| s.chars().count() as u16)
-        .unwrap_or(0);
-    let right_w = right_text.chars().count() as u16 + update_w + gcal_w + site_w + mouse_w + 1;
+    let right_w = right_text.chars().count() as u16 + update_w + gcal_w + site_w + 1;
     let middle_w = area.width.saturating_sub(chip_w).saturating_sub(right_w);
 
     let [chip_area, mid_area, right_area] = Layout::horizontal([
@@ -165,14 +150,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         ));
     }
     if let Some(suffix) = site_suffix {
-        right_spans.push(Span::styled(
-            suffix,
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    if let Some(suffix) = mouse_suffix {
         right_spans.push(Span::styled(
             suffix,
             Style::default()

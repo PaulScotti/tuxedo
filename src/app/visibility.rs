@@ -1,5 +1,5 @@
 use super::App;
-use super::types::{Sort, View};
+use super::types::Sort;
 use crate::core::filter::{self, ListDueBucket};
 
 /// One entry per visible row, parallel to `visible_cache`. Renderers detect
@@ -8,16 +8,14 @@ use crate::core::filter::{self, ListDueBucket};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupKey {
     None,
-    ArchiveDate(String),
     /// `Some('A'..='Z')` for a graded priority, `None` for unprioritized.
     ListPriority(Option<char>),
     ListDue(ListDueBucket),
 }
 
 impl App {
-    /// Indices into the active view's task source after filter + sort, in
-    /// display order. The source is `archive().tasks()` in Archive view,
-    /// `tasks()` otherwise. Reads the cache populated by `recompute_visible`.
+    /// Indices into the task list after filter + sort, in display order.
+    /// Reads the cache populated by `recompute_visible`.
     pub fn visible_indices(&self) -> &[usize] {
         &self.visible_cache
     }
@@ -28,12 +26,9 @@ impl App {
     }
 
     /// Recompute the cached visible-index list and parallel group keys. Call
-    /// after any mutation that affects filter/sort/view/tasks/archive.
+    /// after any mutation that affects filters, sorting, or tasks.
     pub fn recompute_visible(&mut self) {
-        match self.view {
-            View::List => self.rebuild_list_cache(),
-            View::Archive => self.rebuild_archive_cache(),
-        }
+        self.rebuild_list_cache();
     }
 
     fn rebuild_list_cache(&mut self) {
@@ -41,47 +36,32 @@ impl App {
         let tasks = self.store.tasks();
         let today = self.store.today();
 
-        let mut idxs: Vec<usize> = (0..tasks.len())
+        // Rank live work first using the active sort. Recent completed work is
+        // appended to the same tree assembly pass, so a completed ancestor is
+        // never rendered once as context and again in a detached DONE bucket.
+        let mut direct: Vec<usize> = (0..tasks.len())
             .filter(|&i| {
-                filter::list_predicate(
-                    &tasks[i],
-                    self.prefs.show_done,
-                    self.prefs.show_future,
-                    today,
-                    &self.filter,
-                    needle,
-                )
+                !tasks[i].done
+                    && filter::list_predicate(
+                        &tasks[i],
+                        false,
+                        self.prefs.show_future,
+                        today,
+                        &self.filter,
+                        needle,
+                    )
             })
             .collect();
 
         filter::sort_by_prefs_with_week_start(
-            &mut idxs,
+            &mut direct,
             tasks,
             self.prefs.sort,
             today,
             self.prefs.week_start,
         );
-
-        let mut groups: Vec<GroupKey> = match self.prefs.sort {
-            Sort::File => vec![GroupKey::None; idxs.len()],
-            Sort::Priority => idxs
-                .iter()
-                .map(|&i| GroupKey::ListPriority(tasks[i].priority))
-                .collect(),
-            Sort::Due => idxs
-                .iter()
-                .map(|&i| {
-                    GroupKey::ListDue(filter::due_bucket_with_week_start(
-                        &tasks[i],
-                        today,
-                        self.prefs.week_start,
-                    ))
-                })
-                .collect(),
-        };
-
         if self.prefs.show_done {
-            let mut done_idxs: Vec<usize> = (0..tasks.len())
+            let mut done_direct: Vec<usize> = (0..tasks.len())
                 .filter(|&i| {
                     filter::done_bucket_predicate(
                         &tasks[i],
@@ -93,7 +73,7 @@ impl App {
                     )
                 })
                 .collect();
-            done_idxs.sort_by(|&a, &b| {
+            done_direct.sort_by(|&a, &b| {
                 tasks[b]
                     .done_date
                     .as_deref()
@@ -101,39 +81,26 @@ impl App {
                     .cmp(tasks[a].done_date.as_deref().unwrap_or(""))
                     .then_with(|| a.cmp(&b))
             });
-            groups.extend(std::iter::repeat_n(
-                GroupKey::ListDue(ListDueBucket::Done),
-                done_idxs.len(),
-            ));
-            idxs.extend(done_idxs);
+            direct.extend(done_direct);
         }
 
-        self.visible_groups = groups;
-        self.visible_cache = idxs;
-    }
-
-    fn rebuild_archive_cache(&mut self) {
-        let archive = self.store.archive().tasks();
-        let mut idxs: Vec<usize> = (0..archive.len()).collect();
-        idxs.sort_by(|&a, &b| {
-            archive[b]
-                .done_date
-                .as_deref()
-                .unwrap_or("")
-                .cmp(archive[a].done_date.as_deref().unwrap_or(""))
+        let (idxs, groups) = tree_section(tasks, &direct, |best| {
+            if tasks[best].done {
+                return GroupKey::ListDue(ListDueBucket::Done);
+            }
+            match self.prefs.sort {
+                Sort::File => GroupKey::None,
+                Sort::Priority => GroupKey::ListPriority(tasks[best].priority),
+                Sort::Due => GroupKey::ListDue(filter::due_bucket_with_week_start(
+                    &tasks[best],
+                    today,
+                    self.prefs.week_start,
+                )),
+            }
         });
-        let groups: Vec<GroupKey> = idxs
-            .iter()
-            .map(|&i| {
-                let date = archive[i]
-                    .done_date
-                    .clone()
-                    .unwrap_or_else(|| "unknown".into());
-                GroupKey::ArchiveDate(date)
-            })
-            .collect();
-        self.visible_cache = idxs;
+
         self.visible_groups = groups;
+        self.visible_cache = idxs;
     }
 
     pub fn cur_abs(&self) -> Option<usize> {
@@ -158,6 +125,123 @@ impl App {
             self.clamp_cursor();
         }
     }
+}
+
+/// Assemble a filtered/sorted task tree. `ranked_direct` contains only tasks
+/// that directly pass the active predicate in desired sort order. Ancestors
+/// are added for orientation, then complete top-level blocks are ranked by
+/// their best direct member. Within each block, sibling branches follow their
+/// best direct descendant while every parent remains above its own subtree.
+fn tree_section(
+    tasks: &[crate::todo::Task],
+    ranked_direct: &[usize],
+    group_for_best: impl Fn(usize) -> GroupKey,
+) -> (Vec<usize>, Vec<GroupKey>) {
+    if tasks.is_empty() || ranked_direct.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut included = vec![false; tasks.len()];
+    let mut direct = vec![false; tasks.len()];
+    for &index in ranked_direct {
+        if index >= tasks.len() {
+            continue;
+        }
+        direct[index] = true;
+        included[index] = true;
+        let mut depth = tasks[index].depth;
+        for ancestor in (0..index).rev() {
+            if tasks[ancestor].depth < depth {
+                included[ancestor] = true;
+                depth = tasks[ancestor].depth;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut rank = vec![usize::MAX; tasks.len()];
+    for (position, &index) in ranked_direct.iter().enumerate() {
+        if index < rank.len() {
+            rank[index] = position;
+        }
+    }
+
+    // Rebuild the included forest, then let every branch inherit the rank of
+    // its best directly matched descendant. Sorting sibling branches by that
+    // inherited rank gives nested work the same urgency semantics as roots
+    // without ever detaching grandchildren from their parent.
+    let mut parents = vec![None; tasks.len()];
+    let mut children = vec![Vec::<usize>::new(); tasks.len()];
+    let mut stack = Vec::<usize>::new();
+    for (index, task) in tasks.iter().enumerate() {
+        while stack
+            .last()
+            .is_some_and(|parent| tasks[*parent].depth >= task.depth)
+        {
+            stack.pop();
+        }
+        if !included[index] {
+            continue;
+        }
+        if let Some(parent) = stack.last().copied() {
+            parents[index] = Some(parent);
+            children[parent].push(index);
+        }
+        stack.push(index);
+    }
+
+    let mut subtree_rank = rank.clone();
+    for index in (0..tasks.len()).rev() {
+        if !included[index] {
+            continue;
+        }
+        if let Some(parent) = parents[index] {
+            subtree_rank[parent] = subtree_rank[parent].min(subtree_rank[index]);
+        }
+    }
+    for siblings in &mut children {
+        siblings.sort_by_key(|child| (subtree_rank[*child], *child));
+    }
+
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    for (index, task) in tasks.iter().enumerate().skip(1) {
+        if task.depth == 0 {
+            ranges.push((start, index));
+            start = index;
+        }
+    }
+    ranges.push((start, tasks.len()));
+
+    let mut blocks = Vec::new();
+    for (start, end) in ranges {
+        let Some(best) = (start..end)
+            .filter(|&index| direct[index])
+            .min_by_key(|&index| rank[index])
+        else {
+            continue;
+        };
+        blocks.push((rank[best], start, end, best));
+    }
+    blocks.sort_by_key(|&(best_rank, start, _, _)| (best_rank, start));
+
+    let mut indices = Vec::new();
+    let mut groups = Vec::new();
+    for (_, start, end, best) in blocks {
+        let group = group_for_best(best);
+        let mut pending = vec![start];
+        while let Some(index) = pending.pop() {
+            if index >= end || !included[index] {
+                continue;
+            }
+            indices.push(index);
+            groups.push(group.clone());
+            pending.extend(children[index].iter().rev().copied());
+        }
+    }
+    (indices, groups)
 }
 
 #[cfg(test)]
@@ -208,34 +292,6 @@ mod tests {
     }
 
     #[test]
-    fn list_cursor_survives_archive_roundtrip() {
-        let mut app = build_app("a\nb\nc\nd\ne\n");
-        app.cursor = 3;
-        app.set_view(View::Archive);
-        app.set_view(View::List);
-        assert_eq!(app.cursor, 3, "cursor lost on List → Archive → List");
-    }
-
-    #[test]
-    fn archive_indices_point_into_archive_tasks() {
-        let mut app = build_app("a\n");
-        let path = app.archive().path().to_path_buf();
-        app.store.archive = crate::app::Archive::for_test(
-            crate::todo::parse_file(
-                "x 2026-05-01 2026-04-01 first\nx 2026-05-02 2026-04-02 second\n",
-            ),
-            String::new(),
-            path,
-        );
-        app.set_view(View::Archive);
-        let idxs = app.visible_indices();
-        assert_eq!(idxs.len(), 2);
-        for &i in idxs {
-            assert!(app.archive().tasks().get(i).is_some());
-        }
-    }
-
-    #[test]
     fn list_groups_are_none_under_sort_file() {
         let mut app = build_app("(A) a\n(B) b\nc\n");
         app.prefs.sort = Sort::File;
@@ -264,25 +320,27 @@ mod tests {
     fn list_groups_bucket_due_dates_under_sort_due() {
         let raw = "a due:2026-05-04\n\
                    b due:2026-05-06\n\
-                   c due:2026-05-08\n\
-                   d due:2026-05-15\n\
-                   e due:2026-05-25\n\
-                   f\n\
+                   c due:2026-05-07\n\
+                   d due:2026-05-08\n\
+                   e due:2026-05-15\n\
+                   f due:2026-05-25\n\
+                   g\n\
                    (P) h due:2026-05-06\n\
-                   (W) g due:2026-05-06\n";
+                   (W) i due:2026-05-06\n";
         let mut app = build_app(raw);
         app.prefs.sort = Sort::Due;
         app.recompute_visible();
         let groups = app.visible_groups();
-        assert_eq!(groups.len(), 8);
+        assert_eq!(groups.len(), 9);
         assert_eq!(groups[0], GroupKey::ListDue(ListDueBucket::Overdue));
         assert_eq!(groups[1], GroupKey::ListDue(ListDueBucket::Today));
-        assert_eq!(groups[2], GroupKey::ListDue(ListDueBucket::ThisWeek));
-        assert_eq!(groups[3], GroupKey::ListDue(ListDueBucket::NextWeek));
-        assert_eq!(groups[4], GroupKey::ListDue(ListDueBucket::Later));
-        assert_eq!(groups[5], GroupKey::ListDue(ListDueBucket::NoDue));
-        assert_eq!(groups[6], GroupKey::ListDue(ListDueBucket::Pending));
-        assert_eq!(groups[7], GroupKey::ListDue(ListDueBucket::Waiting));
+        assert_eq!(groups[2], GroupKey::ListDue(ListDueBucket::Tomorrow));
+        assert_eq!(groups[3], GroupKey::ListDue(ListDueBucket::ThisWeek));
+        assert_eq!(groups[4], GroupKey::ListDue(ListDueBucket::NextWeek));
+        assert_eq!(groups[5], GroupKey::ListDue(ListDueBucket::Later));
+        assert_eq!(groups[6], GroupKey::ListDue(ListDueBucket::NoDue));
+        assert_eq!(groups[7], GroupKey::ListDue(ListDueBucket::Pending));
+        assert_eq!(groups[8], GroupKey::ListDue(ListDueBucket::Waiting));
     }
 
     #[test]
@@ -305,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn show_done_keeps_today_copy_and_appends_recent_done_bucket() {
+    fn show_done_renders_each_recent_completed_task_once() {
         let raw = "x 2026-05-06 2026-05-01 done today due:2026-05-06\n\
                    x 2026-05-05 2026-05-01 done yesterday due:2026-05-05\n\
                    x 2026-05-03 2026-05-01 done no due\n\
@@ -326,7 +384,6 @@ mod tests {
             vec![
                 "pending due:2026-05-05",
                 "x 2026-05-06 2026-05-01 done today due:2026-05-06",
-                "x 2026-05-06 2026-05-01 done today due:2026-05-06",
                 "x 2026-05-05 2026-05-01 done yesterday due:2026-05-05",
                 "x 2026-05-03 2026-05-01 done no due",
             ]
@@ -335,7 +392,6 @@ mod tests {
             app.visible_groups(),
             &[
                 GroupKey::ListDue(ListDueBucket::Overdue),
-                GroupKey::ListDue(ListDueBucket::Today),
                 GroupKey::ListDue(ListDueBucket::Done),
                 GroupKey::ListDue(ListDueBucket::Done),
                 GroupKey::ListDue(ListDueBucket::Done),
@@ -350,6 +406,112 @@ mod tests {
             .map(|&i| app.tasks()[i].raw.as_str())
             .collect::<Vec<_>>();
         assert_eq!(visible, vec!["pending due:2026-05-05"]);
+    }
+
+    #[test]
+    fn completed_parent_with_open_child_is_one_cohesive_active_tree() {
+        let mut app = build_app(
+            "x 2026-05-06 2026-05-01 completed parent\n\
+             \topen child due:2026-05-06\n",
+        );
+        app.prefs.sort = Sort::Due;
+        app.prefs.show_done = true;
+        app.recompute_visible();
+
+        assert_eq!(app.visible_indices(), &[0, 1]);
+        assert_eq!(
+            app.visible_groups(),
+            &[
+                GroupKey::ListDue(ListDueBucket::Today),
+                GroupKey::ListDue(ListDueBucket::Today),
+            ]
+        );
+    }
+
+    #[test]
+    fn child_search_reveals_ancestor_but_not_unmatched_sibling() {
+        let mut app = build_app("Parent\n\tmatching child\n\tunrelated sibling\nOther root\n");
+        app.prefs.sort = Sort::File;
+        app.filter.search = "matching".into();
+        app.recompute_visible();
+
+        assert_eq!(app.visible_indices(), &[0, 1]);
+    }
+
+    #[test]
+    fn descendant_priority_ranks_whole_tree_without_detaching_children() {
+        let mut app = build_app("Low root\n\t(A) urgent child\n(B) other root\n");
+        app.prefs.sort = Sort::Priority;
+        app.recompute_visible();
+
+        assert_eq!(app.visible_indices(), &[0, 1, 2]);
+        assert_eq!(
+            app.visible_groups(),
+            &[
+                GroupKey::ListPriority(Some('A')),
+                GroupKey::ListPriority(Some('A')),
+                GroupKey::ListPriority(Some('B')),
+            ]
+        );
+    }
+
+    #[test]
+    fn nearest_deadline_buckets_the_whole_tree_in_either_direction() {
+        let mut app = build_app(
+            "Parent tomorrow due:2026-05-07\n\
+             \tChild next week due:2026-05-15\n\
+             Parent next week due:2026-05-15\n\
+             \tChild tomorrow due:2026-05-07\n",
+        );
+        app.prefs.sort = Sort::Due;
+        app.recompute_visible();
+
+        assert_eq!(app.visible_indices(), &[0, 1, 2, 3]);
+        assert_eq!(
+            app.visible_groups(),
+            &[
+                GroupKey::ListDue(ListDueBucket::Tomorrow),
+                GroupKey::ListDue(ListDueBucket::Tomorrow),
+                GroupKey::ListDue(ListDueBucket::Tomorrow),
+                GroupKey::ListDue(ListDueBucket::Tomorrow),
+            ]
+        );
+    }
+
+    #[test]
+    fn due_sort_orders_sibling_subtrees_by_their_most_urgent_member() {
+        let mut app = build_app(
+            "Parent due:2026-05-30\n\
+             \tLater branch due:2026-05-15\n\
+             \t\tToday grandchild due:2026-05-06\n\
+             \tTomorrow low due:2026-05-07\n\
+             \t(A) Tomorrow high due:2026-05-07\n\
+             \tThis week due:2026-05-08\n",
+        );
+        app.prefs.sort = Sort::Due;
+        app.recompute_visible();
+
+        let visible = app
+            .visible_indices()
+            .iter()
+            .map(|&index| app.tasks()[index].raw.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            visible,
+            vec![
+                "Parent due:2026-05-30",
+                "Later branch due:2026-05-15",
+                "Today grandchild due:2026-05-06",
+                "(A) Tomorrow high due:2026-05-07",
+                "Tomorrow low due:2026-05-07",
+                "This week due:2026-05-08",
+            ]
+        );
+        assert!(
+            app.visible_groups()
+                .iter()
+                .all(|group| *group == GroupKey::ListDue(ListDueBucket::Today))
+        );
     }
 
     #[test]
@@ -368,31 +530,5 @@ mod tests {
         let changed = app.refresh_today("2026-05-06".into());
         assert!(!changed);
         assert_eq!(app.today(), "2026-05-06");
-    }
-
-    #[test]
-    fn archive_visible_groups_are_done_date_desc() {
-        let mut app = build_app("a\n");
-        let path = app.archive().path().to_path_buf();
-        app.store.archive = crate::app::Archive::for_test(
-            crate::todo::parse_file(
-                "x 2026-04-01 2026-03-01 older\nx 2026-05-02 2026-04-02 newer\n",
-            ),
-            String::new(),
-            path,
-        );
-        app.set_view(View::Archive);
-        let groups = app.visible_groups();
-        assert_eq!(groups.len(), 2);
-        let first = match &groups[0] {
-            GroupKey::ArchiveDate(d) => d.as_str(),
-            _ => panic!("expected ArchiveDate"),
-        };
-        let second = match &groups[1] {
-            GroupKey::ArchiveDate(d) => d.as_str(),
-            _ => panic!("expected ArchiveDate"),
-        };
-        assert_eq!(first, "2026-05-02");
-        assert_eq!(second, "2026-04-01");
     }
 }

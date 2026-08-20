@@ -1,12 +1,13 @@
-# VHS script for the README hero GIF.
+# VHS script for an optional animated walkthrough (not checked in).
 #
 #   vhs docs/demo.tape  →  docs/demo.gif
 #
-# Four scenes on an empty todo.txt:
+# Five scenes on an empty todo.txt:
 #   1. Empty state
 #   2. Natural-language add
-#   3. Slash-command metadata picker
-#   4. Command palette to toggle complete
+#   3. Nested sub-task capture
+#   4. Slash-command metadata picker
+#   5. Command palette to toggle complete
 
 Output docs/demo.gif
 
@@ -22,7 +23,7 @@ Set Shell "bash"
 # starts from default prefs, regardless of the user's local config. Hidden so
 # the recording opens directly into the TUI.
 Hide
-Type "rm -rf /tmp/tuxedo-demo-cfg && mkdir -p /tmp/tuxedo-demo-cfg && rm -f /tmp/tuxedo-demo.txt /tmp/tuxedo-demo.done.txt && touch /tmp/tuxedo-demo.txt && export TUXEDO_NO_UPDATE_CHECK=1 XDG_CONFIG_HOME=/tmp/tuxedo-demo-cfg && clear"
+Type "rm -rf /tmp/tuxedo-demo-cfg && mkdir -p /tmp/tuxedo-demo-cfg && rm -f /tmp/tuxedo-demo.txt && touch /tmp/tuxedo-demo.txt && export TUXEDO_NO_UPDATE_CHECK=1 XDG_CONFIG_HOME=/tmp/tuxedo-demo-cfg && clear"
 Enter
 Show
 
@@ -36,14 +37,23 @@ Sleep 2500ms
 # Enter, the second Enter saves.
 Type "n"
 Sleep 700ms
-Type "Pay rent monthly on the first, project home"
+Type "Pay rent monthly on the first"
 Sleep 1200ms
 Enter
 Sleep 2000ms
 Enter
 Sleep 1500ms
 
-# 3. Slash-command metadata — type a body, then `/due` opens a calendar and
+# 3. Add a sub-task directly beneath the selected task. It inherits @Paul
+# without cluttering the draft while the user types.
+Type "N"
+Sleep 700ms
+Type "Check account balance"
+Sleep 900ms
+Enter
+Sleep 1600ms
+
+# 4. Slash-command metadata — type a body, then `/due` opens a calendar and
 # `/prio` opens the priority chooser. Enter accepts each step.
 Type "n"
 Sleep 700ms
@@ -68,7 +78,7 @@ Sleep 1200ms
 Enter
 Sleep 1800ms
 
-# 4. Command palette — `:` opens a fuzzy palette over every action. Cursor is
+# 5. Command palette — `:` opens a fuzzy palette over every action. Cursor is
 # still on the just-added birthday gift; "toggle" filters to "toggle complete"
 # and Enter marks the row done.
 Type ":"

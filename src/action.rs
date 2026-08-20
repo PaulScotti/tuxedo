@@ -12,14 +12,22 @@ pub enum Action {
     HalfPageDown,
     HalfPageUp,
     BeginAdd,
-    /// Edit the current task starting in Normal (vim) mode (`e`).
+    /// Add a child below the current task's descendant block.
+    BeginSubtask,
+    /// Edit the current task with direct text input.
     BeginEdit,
-    /// Edit the current task starting in Insert mode (`i`).
-    BeginEditInsert,
+    /// Choose a parent for the current task and its descendants.
+    IndentTask,
+    /// Move the current task and its descendants one level shallower.
+    OutdentTask,
     ToggleComplete,
     Delete,
     Reschedule,
     CyclePriority,
+    /// Toggle the current task's dedicated Pending `(P)` status.
+    TogglePending,
+    /// Toggle the current task's dedicated Waiting `(W)` status.
+    ToggleWaiting,
     BeginSearch,
     OpenHelp,
     OpenSettings,
@@ -27,18 +35,12 @@ pub enum Action {
     Undo,
     ToggleVisual,
     ToggleSelected,
-    GoList,
-    ToggleArchiveView,
-    ArchiveCompleted,
-    ArmF,
-    PickProject,
     PickContext,
-    /// `ff` — open the saved-search cycle picker.
+    /// Open the saved-search cycle picker.
     PickSavedFilter,
-    /// `fs` — name the active `/`-search and persist it.
+    /// Name the active `/`-search and persist it.
     SaveCurrentFilter,
     CycleSort,
-    BeginPromptProject,
     BeginPromptContext,
     ToggleLeftPane,
     ToggleRightPane,
@@ -48,13 +50,10 @@ pub enum Action {
     ToggleShowDone,
     ToggleShowFuture,
     CopyLine,
+    /// Copy only the human-readable description of the current task.
     CopyBody,
-    /// Open the current task's existing `note:` attachment.
-    OpenNote,
-    /// Create a safe note attachment when missing, then open it.
-    CreateOrOpenNote,
     EscapeStack,
-    /// Open the phone-capture overlay (QR + URL). First invocation lazily
+    /// Open the browser-workspace overlay (QR + URL). First invocation lazily
     /// binds the HTTP server; subsequent invocations just re-show the
     /// overlay.
     OpenShare,
@@ -64,18 +63,8 @@ pub enum Action {
     SyncCalendar,
     /// Regenerate and publish the static tasks website.
     SyncTasksSite,
-    /// Toggle terminal mouse capture. When off, native drag-to-select works.
-    ToggleMouseCapture,
     /// Cycle Sunday/Monday as the calendar and due-bucket week start.
     CycleWeekStart,
-    /// Ask AI to coherently organize every live projectless task.
-    AiOrganizeProjects,
-    /// Ask Terra to review the whole private portfolio and stage missing
-    /// project briefs or timeline nodes for explicit approval.
-    AiRefreshPortfolio,
-    /// Open the editable Big Picture + timeline dashboard for the active
-    /// project filter.
-    OpenProjectDashboard,
 }
 
 impl Action {
@@ -90,12 +79,16 @@ impl Action {
             "half_page_down" => Some(Self::HalfPageDown),
             "half_page_up" => Some(Self::HalfPageUp),
             "begin_add" | "add" => Some(Self::BeginAdd),
+            "begin_subtask" | "add_subtask" | "subtask" => Some(Self::BeginSubtask),
             "begin_edit" | "edit" => Some(Self::BeginEdit),
-            "begin_edit_insert" | "edit_insert" => Some(Self::BeginEditInsert),
+            "indent_task" | "indent" => Some(Self::IndentTask),
+            "outdent_task" | "outdent" => Some(Self::OutdentTask),
             "toggle_complete" => Some(Self::ToggleComplete),
             "delete" => Some(Self::Delete),
             "reschedule" => Some(Self::Reschedule),
             "cycle_priority" => Some(Self::CyclePriority),
+            "toggle_pending" | "pending" => Some(Self::TogglePending),
+            "toggle_waiting" | "waiting" => Some(Self::ToggleWaiting),
             "begin_search" | "search" => Some(Self::BeginSearch),
             "open_help" | "help" => Some(Self::OpenHelp),
             "open_settings" | "settings" => Some(Self::OpenSettings),
@@ -103,16 +96,10 @@ impl Action {
             "undo" => Some(Self::Undo),
             "toggle_visual" => Some(Self::ToggleVisual),
             "toggle_selected" => Some(Self::ToggleSelected),
-            "go_list" | "list" => Some(Self::GoList),
-            "toggle_archive_view" | "archive_view" => Some(Self::ToggleArchiveView),
-            "archive_completed" => Some(Self::ArchiveCompleted),
-            "arm_f" => Some(Self::ArmF),
-            "pick_project" => Some(Self::PickProject),
             "pick_context" => Some(Self::PickContext),
             "pick_saved_filter" => Some(Self::PickSavedFilter),
             "save_current_filter" => Some(Self::SaveCurrentFilter),
             "cycle_sort" => Some(Self::CycleSort),
-            "begin_prompt_project" | "prompt_project" => Some(Self::BeginPromptProject),
             "begin_prompt_context" | "prompt_context" => Some(Self::BeginPromptContext),
             "toggle_left_pane" => Some(Self::ToggleLeftPane),
             "toggle_right_pane" => Some(Self::ToggleRightPane),
@@ -123,18 +110,12 @@ impl Action {
             "toggle_show_future" => Some(Self::ToggleShowFuture),
             "copy_line" => Some(Self::CopyLine),
             "copy_body" => Some(Self::CopyBody),
-            "open_note" | "note" => Some(Self::OpenNote),
-            "create_or_open_note" | "create_note" => Some(Self::CreateOrOpenNote),
             "escape_stack" | "escape" => Some(Self::EscapeStack),
             "open_share" | "share" => Some(Self::OpenShare),
             "open_theme_picker" | "theme_picker" => Some(Self::OpenThemePicker),
             "sync_calendar" | "calendar_sync" | "gcal_sync" => Some(Self::SyncCalendar),
             "sync_tasks_site" | "tasks_site_sync" | "site_sync" => Some(Self::SyncTasksSite),
-            "toggle_mouse_capture" | "mouse_capture" => Some(Self::ToggleMouseCapture),
             "cycle_week_start" | "week_start" => Some(Self::CycleWeekStart),
-            "ai_organize_projects" | "organize_projects" => Some(Self::AiOrganizeProjects),
-            "ai_refresh_portfolio" | "refresh_portfolio" => Some(Self::AiRefreshPortfolio),
-            "open_project_dashboard" | "project_dashboard" => Some(Self::OpenProjectDashboard),
             _ => None,
         }
     }
@@ -177,24 +158,50 @@ mod tests {
     }
 
     #[test]
-    fn toggle_mouse_capture_is_rebindable() {
+    fn hierarchy_actions_are_rebindable() {
         assert_eq!(
-            Action::from_keybind_name("toggle_mouse_capture"),
-            Some(Action::ToggleMouseCapture)
+            Action::from_keybind_name("subtask"),
+            Some(Action::BeginSubtask)
         );
         assert_eq!(
-            Action::from_keybind_name("mouse_capture"),
-            Some(Action::ToggleMouseCapture)
+            Action::from_keybind_name("indent"),
+            Some(Action::IndentTask)
+        );
+        assert_eq!(
+            Action::from_keybind_name("outdent"),
+            Some(Action::OutdentTask)
         );
     }
 
     #[test]
-    fn note_actions_are_rebindable() {
-        assert_eq!(Action::from_keybind_name("note"), Some(Action::OpenNote));
+    fn pending_is_rebindable() {
         assert_eq!(
-            Action::from_keybind_name("create_note"),
-            Some(Action::CreateOrOpenNote)
+            Action::from_keybind_name("toggle_pending"),
+            Some(Action::TogglePending)
         );
+        assert_eq!(
+            Action::from_keybind_name("pending"),
+            Some(Action::TogglePending)
+        );
+    }
+
+    #[test]
+    fn waiting_is_rebindable() {
+        assert_eq!(
+            Action::from_keybind_name("toggle_waiting"),
+            Some(Action::ToggleWaiting)
+        );
+        assert_eq!(
+            Action::from_keybind_name("waiting"),
+            Some(Action::ToggleWaiting)
+        );
+    }
+
+    #[test]
+    fn removed_note_attachment_actions_are_not_rebindable() {
+        assert_eq!(Action::from_keybind_name("note"), None);
+        assert_eq!(Action::from_keybind_name("open_note"), None);
+        assert_eq!(Action::from_keybind_name("create_note"), None);
     }
 
     #[test]
@@ -214,34 +221,6 @@ mod tests {
         assert_eq!(
             Action::from_keybind_name("cycle_week_start"),
             Some(Action::CycleWeekStart)
-        );
-    }
-
-    #[test]
-    fn ai_organize_projects_is_rebindable() {
-        assert_eq!(
-            Action::from_keybind_name("ai_organize_projects"),
-            Some(Action::AiOrganizeProjects)
-        );
-    }
-
-    #[test]
-    fn ai_refresh_portfolio_is_rebindable() {
-        assert_eq!(
-            Action::from_keybind_name("ai_refresh_portfolio"),
-            Some(Action::AiRefreshPortfolio)
-        );
-        assert_eq!(
-            Action::from_keybind_name("refresh_portfolio"),
-            Some(Action::AiRefreshPortfolio)
-        );
-    }
-
-    #[test]
-    fn project_dashboard_is_rebindable() {
-        assert_eq!(
-            Action::from_keybind_name("project_dashboard"),
-            Some(Action::OpenProjectDashboard)
         );
     }
 }

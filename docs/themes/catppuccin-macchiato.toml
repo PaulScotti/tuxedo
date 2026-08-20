@@ -27,7 +27,7 @@ pri_c = #a6da95
 pri_d = #8aadf4
 pri_other = #c6a0f6
 
-project = #8aadf4
+subtask = #8aadf4
 context = #8bd5ca
 
 done = #6e738d

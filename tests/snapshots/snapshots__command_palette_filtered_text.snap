@@ -2,35 +2,35 @@
 source: tests/snapshots.rs
 expression: buffer_to_text(&buf)
 ---
- FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  18 tas DETAIL                           
+ FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  20 tas DETAIL                           
                                                                                                     
- PROJECTS                  (2)  PRIORITY A  ────────────────────── priority  (A)                    
-   +work             4      1 ▸ (A) Finish Q2 board deck +work @la created   2026-05-01             
-   +health           3      2   (A) Call dentist to reschedule cle due       2026-05-06  today      
-   +finance          2     (3)  PRIORITY B  ────────────────────── projects  +work                  
-   +home            ┌ tuxedo · command ────────────────────────────────────────┐ptop                
-   +learning        │ > arch█  5 matches                                       │                    
-   +personal        │──────────────────────────────────────────────────────────│                    
-   +travel          │ ▶ archive completed tasks                              A │                    
-                    │   toggle archive view                                  a │1 Finish Q2 board   
- COMBOS             │   open active project dashboard                    Enter │aptop               
-   Paul+Personal    │   search tasks                                         / │6                   
-   Employees        │   save search as filter                               fs │                    
-   C-Suite          │                                                          │                    
-   No Context       │                                                          │                    
-                    │                                                          │                    
- CONTEXTS           │                                                          │                    
-   @errands         │                                                          │ed                  
+ COMBOS                    (4)  PRIORITY A  ────────────────────── priority  (A)                    
+   Work             19      1 ▾ ▸ (A) Finish Q2 board deck @laptop created   2026-05-01             
+   Paul+Personal     0      2    ↳       Refresh operating metrics last modified  2026-05-01        
+   Employees        18      3    ↳       Tighten the product narra due       2026-05-06  today      
+   C-Suite          ┌ tuxedo · command ────────────────────────────────────────┐ptop                
+   No Context       │ > arch█  2 matches                                       │                    
+                    │──────────────────────────────────────────────────────────│                    
+ CONTEXTS           │ ▶ search tasks                                         / │                    
+   @laptop          │   save search as filter                                  │1 Finish Q2 board   
+   @errands         │                                                          │due:2026-05-06      
    @home            │                                                          │                    
-   @laptop          │                                                          │                    
    @phone           │                                                          │                    
+                    │                                                          │                    
+                    │                                                          │                    
+                    │                                                          │                    
+                    │                                                          │                    
+                    │                                                          │ed                  
+                    │                                                          │                    
+                    │                                                          │                    
+                    │                                                          │                    
                     │                                                          │                    
                     │                                                          │                    
                     │  ↑↓ / Ctrl-N/P navigate · Enter run · Esc cancel         │                    
                     └──────────────────────────────────────────────────────────┘                    
+                           20   ✓     Renew domain registration @l                                  
                                                                                                     
                                                                                                     
                                                                                                     
                                                                                                     
-                                                                                                    
- COMMAND   type to filter · Enter run · Esc cancel           18 open · 2026-05-06 · tuxedo 2026.7.1
+ COMMAND   type to filter · Enter run · Esc cancel           20 open · 2026-05-06 · tuxedo 2026.7.2

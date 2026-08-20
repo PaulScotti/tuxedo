@@ -1,12 +1,12 @@
 {
-  "name": "tuxedo capture",
+  "name": "tuxedo tasks",
   "short_name": "tuxedo",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#1a1c1f",
-  "theme_color": "#1a1c1f",
+  "background_color": "#0d0e10",
+  "theme_color": "#0d0e10",
   "icons": [
     {
       "src": "/icon.svg",

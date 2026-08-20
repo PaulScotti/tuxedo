@@ -2,35 +2,35 @@
 source: tests/snapshots.rs
 expression: buffer_to_text(&buf)
 ---
- FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  18 tas DETAIL                           
+ FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  20 tas DETAIL                           
                                                                                                     
- PROJECTS                  (2)  PRIORITY A  ────────────────────── priority  (A)                    
-   +work             4      1 ▸ (A) Finish Q2 board deck +work @la created   2026-05-01             
-   +health           3      2   (A) Call dentist to reschedule cle due       2026-05-06  today      
-   +finance          2     (3)  PRIORITY B  ────────────────────── projects  +work                  
-   +home             1      3   (B) Review pull requests for auth  contexts  @laptop                
-   +learning         1      4   (B) Renew passport before summer t                                  
-   +personal         1      5   (B) Draft hiring rubric for senior RAW                              
-   +travel           1     (2)  PRIORITY C  ──────────────────────                                  
-                            6   (C) Pay quarterly estimated taxes  (A) 2026-05-01 Finish Q2 board   
- COMBOS                     7   (C) Order new running shoes +healt deck +work @laptop               
-   Paul+Personal     0     (8)┌ ADD TASK ────────────────────────────┐:2026-05-06                   
-   Employees        15      8 │                                      │                              
-   C-Suite           0      9 │  › fore summer trip +travel @errands█│                              
-   No Context        1     10 │  ok · pri A · 1 +project 1 @context  │                              
-                           11 │                                      │ENDAR                         
- CONTEXTS                  12 │  format: (A) Buy milk +shop @home due│                              
-   @errands          4     13 │                                      │l not loaded                  
-   @home             4     14 └───┌ DUE ───────────────────────────────────────────┐                
-   @laptop           4     15     │  ‹  May 2026  ›                                │                
-   @phone            3     (3)  DO│    S   M   T   W   T   F   S                   │                
-                           16 ✓   │                        1   2                   │                
-                           17 ✓   │    3   4   5   6   7   8   9                   │                
-                           18 ✓   │   10  11  12  13  14  15  16                   │                
-                                  │   17  18  19  20  21  22  23                   │                
-                                  │   24  25  26  27  28  29  30                   │                
+ COMBOS                    (4)  PRIORITY A  ────────────────────── priority  (A)                    
+   Work             19      1 ▾ ▸ (A) Finish Q2 board deck @laptop created   2026-05-01             
+   Paul+Personal     0      2    ↳       Refresh operating metrics last modified  2026-05-01        
+   Employees        18      3    ↳       Tighten the product narra due       2026-05-06  today      
+   C-Suite           0      4     (A) Call dentist to reschedule c contexts  @laptop                
+   No Context        1     (5)  PRIORITY B  ──────────────────────                                  
+                            5 ▾   (B) Ship the auth refactor @lapt RAW                              
+ CONTEXTS                   6 ┌ ADD TASK ────────────────────────────┐                              
+   @laptop           7      7 │  ● TASK                              │ 2026-05-01 Finish Q2 board   
+   @errands          4      8 │  › (A) Renew passport before summer  │k @laptop due:2026-05-06      
+   @home             4      9 │    trip @errands█                    │                              
+   @phone            3     (2)│  ok · pri A · 1 @context             │                              
+                           10 │                                      │                              
+                           11 │    NOTES                             │                              
+                           (7)│  ›                                   │ENDAR                         
+                           12 │                                      │                              
+                           13 │    [ ] Already done?                 │l not loaded                  
+                           14 │   ┌ DUE ───────────────────────────────────────────┐                
+                           15 │  T│  ‹  May 2026  ›                                │                
+                           16 └───│    S   M   T   W   T   F   S                   │                
+                           17     │                        1   2                   │                
+                           18     │    3   4   5   6   7   8   9                   │                
+                           (2)  DO│   10  11  12  13  14  15  16                   │                
+                           19   ✓ │   17  18  19  20  21  22  23                   │                
+                           20   ✓ │   24  25  26  27  28  29  30                   │                
                                   │   31                                           │                
                                   │                                                │                
                                   │  Thu May 7                                     │                
                                   │  t today · T tmw · w +1w · m +1mo · x clear    │                
- INSERT   Enter save · Esc normal └────────────────────────────────────────────────┘tuxedo 2026.7.1
+ NEW TASK   Tab task/notes/done · └────────────────────────────────────────────────┘tuxedo 2026.7.2

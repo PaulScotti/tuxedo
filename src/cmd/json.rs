@@ -51,11 +51,15 @@ pub fn task_object(n: usize, t: &Task, out: &mut String) {
     out.push(':');
     out.push_str(&n.to_string());
     out.push(',');
-    opt(out, "raw", &Some(t.raw.clone()));
+    opt(out, "raw", &Some(t.editable_raw()));
     out.push(',');
     esc("done", out);
     out.push(':');
     out.push_str(if t.done { "true" } else { "false" });
+    out.push(',');
+    esc("depth", out);
+    out.push(':');
+    out.push_str(&t.depth.to_string());
     out.push(',');
     esc("priority", out);
     out.push(':');
@@ -66,9 +70,13 @@ pub fn task_object(n: usize, t: &Task, out: &mut String) {
     out.push(',');
     opt(out, "created", &t.created_date);
     out.push(',');
-    opt(out, "completed", &t.done_date);
+    opt(
+        out,
+        "modified",
+        &t.inferred_modified_date().map(str::to_string),
+    );
     out.push(',');
-    arr(out, "projects", &t.projects);
+    opt(out, "completed", &t.done_date);
     out.push(',');
     arr(out, "contexts", &t.contexts);
     out.push(',');
@@ -115,4 +123,23 @@ fn arr_only(out: &mut String, values: &[String]) {
         esc(v, out);
     }
     out.push(']');
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_json_separates_modified_from_clean_raw_text() {
+        let task =
+            crate::todo::parse_line("2026-05-01 Draft report modified:2026-07-20T21:30:00.000Z")
+                .unwrap();
+        let mut output = String::new();
+        task_object(1, &task, &mut output);
+
+        assert!(output.contains(r#""raw":"2026-05-01 Draft report""#));
+        assert!(output.contains(r#""modified":"2026-07-20""#));
+        assert!(!output.contains("Draft report modified:"));
+    }
 }

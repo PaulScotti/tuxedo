@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
@@ -20,6 +19,15 @@ pub enum AddOutcome {
     Invalid,
 }
 
+/// Which control owns focus in the Add/Edit Task pop-up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EditField {
+    #[default]
+    Task,
+    Notes,
+    AlreadyDone,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
@@ -28,76 +36,22 @@ pub enum Mode {
     Visual,
     Help,
     Settings,
-    PromptProject,    // text input → add project on current task
     PromptContext,    // text input → add/remove context on current task
-    PickProject,      // j/k cycles through projects to filter by
     PickContext,      // j/k cycles through contexts to filter by
     PickSavedFilter,  // j/k cycles through saved searches to apply
     PromptSaveFilter, // text input → name the current search and save it
     CommandPalette,
-    /// QR + URL overlay for the in-TUI capture server. Any key
+    /// QR + URL overlay for the in-TUI browser workspace. Any key
     /// dismisses; press `s` again to re-open without rebinding (the
     /// server stays running once started).
     Share,
     /// Theme picker dialog — j/k to preview themes, Enter to accept,
     /// Esc to revert.
     PickTheme,
-    /// Full-screen project Big Picture + dependency timeline. The underlying
-    /// task view/filter remain intact so closing returns to the same list.
-    ProjectDashboard,
-    /// One-line editor for a project goal, target date, or timeline node.
-    ProjectEdit,
     /// First-run welcome prompt, shown when `tuxedo` is launched with no
     /// target and no `./todo.txt` exists. `c` creates `./todo.txt`, `s`
     /// opens the bundled sample, `q`/`Esc` quits without creating anything.
     Welcome,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProjectEditTarget {
-    Goal,
-    Start,
-    Target,
-    NodeTitle(String),
-    NodeStart(String),
-    NodeEnd(String),
-    NewNode,
-}
-
-#[derive(Debug, Clone)]
-pub struct ProjectDashboardState {
-    pub project: Option<String>,
-    pub cursor: usize,
-    pub scroll: Cell<u16>,
-    pub edit_target: Option<ProjectEditTarget>,
-}
-
-impl Default for ProjectDashboardState {
-    fn default() -> Self {
-        Self {
-            project: None,
-            cursor: 0,
-            scroll: Cell::new(0),
-            edit_target: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum View {
-    List,
-    Archive,
-}
-
-impl View {
-    /// Stable slot index for keying per-view state arrays. Don't reorder the
-    /// `View` variants without updating this together.
-    pub fn idx(self) -> usize {
-        match self {
-            View::List => 0,
-            View::Archive => 1,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,24 +160,19 @@ impl FromStr for Density {
 
 #[derive(Debug, Clone, Default)]
 pub struct Filter {
-    pub project: Option<String>,
     pub context: Option<String>,
     pub context_group: Option<ContextGroup>,
     pub search: String,
 }
 
 impl Filter {
-    /// True when at least one of project / context / search is non-empty.
+    /// True when at least one of context / group / search is non-empty.
     pub fn has_any(&self) -> bool {
-        self.project.is_some()
-            || self.context.is_some()
-            || self.context_group.is_some()
-            || !self.search.is_empty()
+        self.context.is_some() || self.context_group.is_some() || !self.search.is_empty()
     }
 
     /// Drop every filter component back to its empty state.
     pub fn clear(&mut self) {
-        self.project = None;
         self.context = None;
         self.context_group = None;
         self.search.clear();
@@ -232,6 +181,7 @@ impl Filter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextGroup {
+    Work,
     PaulPersonal,
     Employees,
     CSuite,
@@ -241,6 +191,7 @@ pub enum ContextGroup {
 impl ContextGroup {
     pub fn all() -> &'static [Self] {
         &[
+            Self::Work,
             Self::PaulPersonal,
             Self::Employees,
             Self::CSuite,
@@ -249,11 +200,12 @@ impl ContextGroup {
     }
 
     pub fn public_site() -> &'static [Self] {
-        &[Self::Employees, Self::CSuite, Self::NoContext]
+        &[Self::Work, Self::Employees, Self::CSuite, Self::NoContext]
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Work => "Work",
             Self::PaulPersonal => "Paul+Personal",
             Self::Employees => "Employees",
             Self::CSuite => "C-Suite",
@@ -263,6 +215,7 @@ impl ContextGroup {
 
     pub fn slug(self) -> &'static str {
         match self {
+            Self::Work => "work",
             Self::PaulPersonal => "paul-personal",
             Self::Employees => "employees",
             Self::CSuite => "c-suite",
@@ -272,8 +225,8 @@ impl ContextGroup {
 }
 
 /// A user-named saved search. `query` is a `/` task-search string
-/// (case-insensitive contiguous term match on the task body), recalled via the
-/// `ff` picker and persisted as a `filter.<name> = <query>` line in the config.
+/// (case-insensitive contiguous term match on the task body), recalled through
+/// the picker and persisted as a `filter.<name> = <query>` line in the config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedFilter {
     pub name: String,

@@ -1,13 +1,5 @@
-use super::App;
 use super::draft_overlay::DraftOverlay;
-
-/// Sub-mode for the edit/add dialog, mirroring vim's modal editing model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DialogInputMode {
-    #[default]
-    Insert,
-    Normal,
-}
+use super::{App, EditField};
 
 /// Byte offset within a draft `String`. Construction enforces UTF-8 char-boundary
 /// landing, so cursor positions can't be left mid-codepoint by direct assignment.
@@ -47,7 +39,6 @@ pub struct DraftState {
     /// priority chooser). At most one at a time. `None` is the default — the
     /// user is just editing text.
     overlay: Option<DraftOverlay>,
-    input_mode: DialogInputMode,
 }
 
 impl DraftState {
@@ -79,32 +70,20 @@ impl DraftState {
         self.overlay = overlay;
     }
 
-    pub fn input_mode(&self) -> DialogInputMode {
-        self.input_mode
-    }
-
-    pub fn set_input_mode(&mut self, mode: DialogInputMode) {
-        self.input_mode = mode;
-    }
-
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = DraftCursor::zero();
         self.reset_autocomplete();
         self.overlay = None;
-        self.input_mode = DialogInputMode::Insert;
     }
 
-    /// Replace the text and park the cursor at the end. Used when entering
-    /// edit mode or otherwise seeding the input from existing text. The input
-    /// sub-mode is the caller's choice — `App::draft_set` (`e`) lands in
-    /// Normal mode, `App::draft_set_insert` (`i`) lands in Insert mode.
-    pub fn set(&mut self, s: String, mode: DialogInputMode) {
+    /// Replace the text and park the cursor at the end. Every dialog accepts
+    /// text immediately; caret movement is available through arrows or click.
+    pub fn set(&mut self, s: String) {
         self.cursor = DraftCursor::at_end(&s);
         self.text = s;
         self.reset_autocomplete();
         self.overlay = None;
-        self.input_mode = mode;
     }
 
     pub fn insert_char(&mut self, c: char) {
@@ -324,16 +303,15 @@ impl App {
         self.draft.clear();
     }
 
-    /// Seed the edit dialog and open it in Normal mode (`e`), so vim users can
-    /// navigate before changing anything.
+    /// Seed the direct-input editor.
     pub fn draft_set(&mut self, s: String) {
-        self.draft.set(s, DialogInputMode::Normal);
+        self.draft.set(s);
     }
 
-    /// Seed the edit dialog and open it in Insert mode (`i`), for immediate
-    /// typing without the vim modal step.
+    /// Compatibility alias for older internal call sites. There is only one
+    /// direct-input editor now.
     pub fn draft_set_insert(&mut self, s: String) {
-        self.draft.set(s, DialogInputMode::Insert);
+        self.draft.set(s);
     }
 
     pub fn draft_insert_char(&mut self, c: char) {
@@ -395,6 +373,118 @@ impl App {
     pub fn draft_kill_to_end(&mut self) {
         self.draft.kill_to_end();
     }
+
+    pub fn edit_field(&self) -> EditField {
+        self.edit_field
+    }
+
+    pub fn edit_notes(&self) -> &DraftState {
+        &self.edit_notes
+    }
+
+    pub fn edit_set_field(&mut self, field: EditField) {
+        if self.selection.editing().is_some() && field == EditField::AlreadyDone {
+            return;
+        }
+        self.edit_field = field;
+    }
+
+    pub fn edit_toggle_field(&mut self) {
+        self.edit_step_field(false);
+    }
+
+    pub fn edit_step_field(&mut self, reverse: bool) {
+        let editing = self.selection.editing().is_some();
+        let next = match (editing, reverse, self.edit_field) {
+            (true, _, EditField::Task) => EditField::Notes,
+            (true, _, EditField::Notes | EditField::AlreadyDone) => EditField::Task,
+            (false, false, EditField::Task) => EditField::Notes,
+            (false, false, EditField::Notes) => EditField::AlreadyDone,
+            (false, false, EditField::AlreadyDone) => EditField::Task,
+            (false, true, EditField::Task) => EditField::AlreadyDone,
+            (false, true, EditField::Notes) => EditField::Task,
+            (false, true, EditField::AlreadyDone) => EditField::Notes,
+        };
+        self.edit_field = next;
+    }
+
+    pub fn edit_notes_move_to(&mut self, byte: usize) {
+        self.edit_field = EditField::Notes;
+        self.edit_notes.move_to(byte);
+    }
+
+    pub fn edit_task_move_to(&mut self, byte: usize) {
+        self.edit_field = EditField::Task;
+        self.draft.move_to(byte);
+    }
+
+    fn active_input_mut(&mut self) -> &mut DraftState {
+        if self.edit_field == EditField::Notes {
+            &mut self.edit_notes
+        } else {
+            &mut self.draft
+        }
+    }
+
+    pub fn input_text(&self) -> &str {
+        if self.edit_field == EditField::Notes {
+            self.edit_notes.text()
+        } else {
+            self.draft.text()
+        }
+    }
+
+    pub fn input_insert_char(&mut self, c: char) {
+        self.active_input_mut().insert_char(c);
+    }
+
+    pub fn input_backspace(&mut self) {
+        self.active_input_mut().backspace();
+    }
+
+    pub fn input_delete_forward(&mut self) {
+        self.active_input_mut().delete_forward();
+    }
+
+    pub fn input_left(&mut self) {
+        self.active_input_mut().move_left();
+    }
+
+    pub fn input_right(&mut self) {
+        self.active_input_mut().move_right();
+    }
+
+    pub fn input_home(&mut self) {
+        self.active_input_mut().move_home();
+    }
+
+    pub fn input_end(&mut self) {
+        self.active_input_mut().move_end();
+    }
+
+    pub fn input_word_forward(&mut self) {
+        self.active_input_mut().move_word_forward();
+    }
+
+    pub fn input_word_backward(&mut self) {
+        self.active_input_mut().move_word_backward();
+    }
+
+    pub fn input_delete_word_forward(&mut self) {
+        self.active_input_mut().delete_word_forward();
+    }
+
+    pub fn input_delete_word_backward(&mut self) {
+        self.active_input_mut().delete_word_backward();
+    }
+
+    pub fn input_kill_to_start(&mut self) {
+        self.active_input_mut().kill_to_start();
+    }
+
+    pub fn input_kill_to_end(&mut self) {
+        self.active_input_mut().kill_to_end();
+    }
 }
 
 pub(super) fn prev_char_boundary(s: &str, i: usize) -> usize {
@@ -416,23 +506,14 @@ fn next_char_boundary(s: &str, i: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::DialogInputMode;
     use crate::app::test_support::build_app;
 
     #[test]
-    fn draft_set_opens_in_normal_mode() {
-        // `e` seeds the edit dialog in Normal mode for vim-style navigation.
+    fn draft_set_accepts_text_immediately() {
         let mut app = build_app("");
         app.draft_set("hello".into());
-        assert_eq!(app.draft.input_mode(), DialogInputMode::Normal);
-    }
-
-    #[test]
-    fn draft_set_insert_opens_in_insert_mode() {
-        // `i` seeds the edit dialog in Insert mode for immediate typing.
-        let mut app = build_app("");
-        app.draft_set_insert("hello".into());
-        assert_eq!(app.draft.input_mode(), DialogInputMode::Insert);
+        app.draft_insert_char('!');
+        assert_eq!(app.draft.text(), "hello!");
     }
 
     #[test]

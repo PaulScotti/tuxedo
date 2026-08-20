@@ -597,7 +597,7 @@ pub fn task_key(idx: usize, task: &Task) -> String {
     if let Some(uid) = kv_token(&task.raw, "uid") {
         format!("uid:{uid}")
     } else {
-        format!("line:{}:{:016x}", idx + 1, fnv1a64(&task.raw))
+        format!("line:{}:{:016x}", idx + 1, fnv1a64(&task.editable_raw()))
     }
 }
 
@@ -939,6 +939,16 @@ mod tests {
         let task = crate::todo::parse_line("Call dentist due:2026-06-24").expect("valid task");
         assert_eq!(task_key(0, &task), task_key(0, &task));
         assert_ne!(task_key(0, &task), task_key(1, &task));
+    }
+
+    #[test]
+    fn task_key_fallback_ignores_internal_modified_metadata() {
+        let original = crate::todo::parse_line("Call dentist due:2026-06-24").expect("valid task");
+        let modified = crate::todo::parse_line(
+            "Call dentist due:2026-06-24 modified:2026-07-20T21:30:00.000Z",
+        )
+        .expect("valid task");
+        assert_eq!(task_key(0, &original), task_key(0, &modified));
     }
 
     #[test]

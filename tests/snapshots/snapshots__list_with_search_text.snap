@@ -2,30 +2,25 @@
 source: tests/snapshots.rs
 expression: buffer_to_text(&buf)
 ---
- FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  6 task DETAIL                           
+ FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  0 task DETAIL                           
                                                                                                     
- PROJECTS                  (1)  PRIORITY A  ────────────────────── priority  (A)                    
-   +work             4      1 ▸ (A) Finish Q2 board deck +work @la created   2026-05-01             
-   +health           3     (2)  PRIORITY B  ────────────────────── due       2026-05-06  today      
-   +finance          2      2   (B) Review pull requests for auth  projects  +work                  
-   +home             1      3   (B) Draft hiring rubric for senior contexts  @laptop                
-   +learning         1     (1)  NO PRIORITY  ─────────────────────                                  
-   +personal         1      4       Migrate analytics to new pipel RAW                              
-   +travel           1     (2)  DONE  ────────────────────────────                                  
-                            5 ✓     Submit expense report +work @l (A) 2026-05-01 Finish Q2 board   
- COMBOS                     6 ✓     Renew domain registration +wor deck +work @laptop               
-   Paul+Personal     0                                             due:2026-05-06                   
-   Employees        15                                                                              
+ COMBOS                      no tasks match                        (no task)                        
+   Work             19                                                                              
+   Paul+Personal     0                                                                              
+   Employees        18                                                                              
    C-Suite           0                                                                              
    No Context        1                                                                              
-                                                                   CALENDAR                         
+                                                                                                    
  CONTEXTS                                                                                           
-   @errands          4                                             gcal not loaded                  
+   @laptop           7                                                                              
+   @errands          4                                                                              
    @home             4                                                                              
-   @laptop           4                                                                              
    @phone            3                                                                              
                                                                                                     
                                                                                                     
+                                                                   CALENDAR                         
+                                                                                                    
+                                                                   gcal not loaded                  
                                                                                                     
                                                                                                     
                                                                                                     
@@ -33,4 +28,9 @@ expression: buffer_to_text(&buf)
                                                                                                     
                                                                                                     
                                                                                                     
- NORMAL   j/k · n new · r reschedule · x done · / search · ? h6 open · 2026-05-06 · tuxedo 2026.7.1
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+ NORMAL   ↑↓ select · Enter edit · c copy · n new · N child · 0 open · 2026-05-06 · tuxedo 2026.7.2

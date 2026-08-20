@@ -1,7 +1,7 @@
 //! Sibling `inbox.txt` capture flow.
 //!
 //! External producers (shell appends, iOS Shortcuts writing to a sync
-//! folder, `tuxedo serve`'s POST handler) drop one task per line into a
+//! folder, or browser-workspace integrations) drop one task per line into a
 //! sibling `inbox.txt`. The running TUI drains it on each external-change
 //! poll (~250 ms): each line is run through the natural-language
 //! pipeline, given a creation date if missing, validated, and merged
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::NaiveDate;
 
-use crate::{nl, todo};
+use crate::{nl, recurrence, todo};
 
 pub const FILENAME: &str = "inbox.txt";
 pub const STAGING_FILENAME: &str = "inbox.txt.tuxedo-staging";
@@ -36,7 +36,7 @@ pub fn staging_path_for(todo_path: &Path) -> PathBuf {
 }
 
 /// Advisory-lock file guarding `inbox.txt`. Held briefly by both the
-/// `tuxedo serve` POST handler (around its append) and the TUI drain
+/// browser-workspace handler (around its append) and the TUI drain
 /// (around its rename-and-merge). Without it the writer's `open` could
 /// pin the inode after the drain has renamed it to `staging`, the
 /// drain reads the still-empty staging, deletes it, and the writer's
@@ -76,7 +76,7 @@ fn sibling(todo_path: &Path, name: &str) -> PathBuf {
 /// Full save pipeline for one free-text line: natural-language rewrite,
 /// creation-date insertion, validation. Returns the parsed [`todo::Task`]
 /// ready to push onto `App::tasks`. Used by the inbox drain and the
-/// `tuxedo serve` POST handler.
+/// browser-workspace handler.
 pub fn canonicalize_line(text: &str, today: NaiveDate) -> Result<todo::Task, todo::ParseError> {
     let mut text = text.trim().to_string();
     if text.is_empty() {
@@ -104,22 +104,66 @@ pub fn finalize_line(text: &str, today_str: &str) -> Result<todo::Task, todo::Pa
         } else {
             text.to_string()
         };
-    let task = todo::parse_line(&canonical)?;
+    let mut task = todo::parse_line(&canonical)?;
 
-    if task.done || task.created_date.is_some() {
+    if task.done {
         return Ok(task);
     }
     if today_str.len() != 10 || NaiveDate::parse_from_str(today_str, "%Y-%m-%d").is_err() {
         return Ok(task);
     }
 
-    let stripped = todo::strip_priority(&canonical);
-    let body = stripped.trim_start();
-    if todo::starts_with_iso_date(body) {
+    if task.created_date.is_none() {
+        let stripped = todo::strip_priority(&canonical);
+        let body = stripped.trim_start();
+        if !todo::starts_with_iso_date(body) {
+            let prefix = &canonical[..canonical.len() - stripped.len()];
+            task = todo::parse_line(&format!("{prefix}{today_str} {body}"))?;
+        }
+    }
+
+    ensure_recurrence_due(task, today_str)
+}
+
+/// Give the first occurrence of a valid recurring task a concrete due date.
+/// An explicit `due:` always wins. Keeping this normalization in the common
+/// save path makes TUI, CLI, inbox, browser, and edited tasks agree.
+pub fn ensure_recurrence_due(
+    task: todo::Task,
+    today_str: &str,
+) -> Result<todo::Task, todo::ParseError> {
+    if task.done
+        || task.due.is_some()
+        || task
+            .rec
+            .as_deref()
+            .and_then(recurrence::parse_rec_spec)
+            .is_none()
+        || today_str.len() != 10
+        || NaiveDate::parse_from_str(today_str, "%Y-%m-%d").is_err()
+    {
         return Ok(task);
     }
-    let prefix = &canonical[..canonical.len() - stripped.len()];
-    todo::parse_line(&format!("{prefix}{today_str} {body}"))
+
+    let mut out = Vec::new();
+    let mut inserted = false;
+    for token in todo::tokens(&task.raw) {
+        if !inserted
+            && token.key_value.is_some_and(|metadata| {
+                metadata.key.eq_ignore_ascii_case("rec") || metadata.key.eq_ignore_ascii_case("t")
+            })
+        {
+            out.push(format!("due:{today_str}"));
+            inserted = true;
+        }
+        out.push(token.raw.to_string());
+    }
+    if !inserted {
+        out.push(format!("due:{today_str}"));
+    }
+    let mut normalized = todo::parse_line(&out.join(" "))?;
+    normalized.depth = task.depth;
+    Ok(normalized)
 }
 
 #[cfg(test)]
@@ -206,6 +250,25 @@ mod tests {
     }
 
     #[test]
+    fn recurring_task_without_due_starts_today_and_keeps_canonical_order() {
+        let task = canonicalize_line("Exercise rec:1b", today()).unwrap();
+        assert_eq!(task.created_date.as_deref(), Some("2026-05-13"));
+        assert_eq!(task.due.as_deref(), Some("2026-05-13"));
+        assert_eq!(task.rec.as_deref(), Some("1b"));
+        assert_eq!(task.raw, "2026-05-13 Exercise due:2026-05-13 rec:1b");
+    }
+
+    #[test]
+    fn recurring_task_preserves_explicit_due_and_invalid_rec_gets_no_due() {
+        let explicit = finalize_line("Exercise due:2026-05-15 rec:1b", "2026-05-13").unwrap();
+        assert_eq!(explicit.due.as_deref(), Some("2026-05-15"));
+        assert_eq!(explicit.raw.matches("due:").count(), 1);
+
+        let invalid = finalize_line("Exercise rec:weekday", "2026-05-13").unwrap();
+        assert!(invalid.due.is_none());
+    }
+
+    #[test]
     fn canonicalize_does_not_prepend_date_when_already_present() {
         let task = canonicalize_line("2026-04-01 already dated", today()).unwrap();
         assert_eq!(task.created_date.as_deref(), Some("2026-04-01"));
@@ -264,16 +327,16 @@ mod tests {
     }
 
     #[test]
-    fn canonicalize_natural_language_with_project_and_priority() {
-        // Prose with priority, project, recurrence, threshold — should
-        // produce a fully canonical line with creation date.
+    fn canonicalize_natural_language_keeps_project_phrase_literal() {
+        // Project-like prose is ordinary task text while recurrence and
+        // threshold language still canonicalize.
         let task = canonicalize_line(
             "Pay rent monthly on the first show 3 days before project home",
             today(),
         )
         .unwrap();
         assert_eq!(task.priority, None);
-        assert!(task.projects.contains(&"home".to_string()));
+        assert!(task.raw.contains("project home"));
         assert_eq!(task.due.as_deref(), Some("2026-06-01"));
         assert_eq!(task.rec.as_deref(), Some("+1m"));
         assert_eq!(task.threshold.as_deref(), Some("-3d"));

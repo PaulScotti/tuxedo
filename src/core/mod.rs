@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 
 use crate::todo::{self, Task};
 
-mod archive;
 mod external;
 mod history;
 mod mutations;
+mod persist;
 
 pub mod filter;
 pub mod outcome;
@@ -18,84 +18,104 @@ pub mod outcome;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub use archive::Archive;
 pub use history::History;
 pub use outcome::{
-    AddOutcome, ArchiveDeleteOutcome, ArchiveOutcome, BulkCompleteOutcome, BulkDeleteOutcome,
-    CompleteOutcome, DeleteOutcome, DrainReport, EditOutcome, PriorityOutcome, ProjectBatchOutcome,
-    Reconcile, StoreError, TagOutcome, UnarchiveOutcome, UndoOutcome,
+    AddOutcome, BulkCompleteOutcome, BulkDeleteOutcome, CompleteOutcome, DeleteOutcome,
+    DrainReport, EditOutcome, HierarchyOutcome, PriorityOutcome, Reconcile, StoreError, TagOutcome,
+    UndoOutcome,
 };
 
-/// The durable task store. Owns the live task list, the sibling `done.txt`
-/// archive, undo history, and the on-disk reconciliation snapshot.
+/// The durable task store. Owns the live task list, undo history, and on-disk
+/// reconciliation snapshots.
 pub struct Store {
     pub(crate) tasks: Vec<Task>,
     pub(crate) history: History,
-    pub(crate) archive: Archive,
     pub(crate) file_path: PathBuf,
     /// Snapshot of the file body the last time we read or wrote it; used by
     /// `reconcile` to detect external edits.
     pub(crate) last_disk: String,
+    /// Optional second live-task file. When configured, tasks carrying the
+    /// `@Personal` context are persisted here and every other task remains in
+    /// `file_path`. The in-memory list stays merged for all callers.
+    pub(crate) personal_file: Option<PersonalFile>,
     pub(crate) today: String,
 }
 
+pub(crate) struct PersonalFile {
+    pub(crate) path: PathBuf,
+    pub(crate) last_disk: String,
+}
+
 impl Store {
-    /// Construct a store, loading the archive (`done.txt`) off-thread from the
-    /// sibling of `file_path`. Used by the TUI so the first frame doesn't wait
-    /// on the archive read.
+    /// Construct a single-file store.
     pub fn new(file_path: PathBuf, body: String, today: String) -> Self {
-        let archive = Archive::spawn(&file_path);
-        Self::assemble(file_path, archive, body, today)
+        Self::assemble(file_path, body, today)
     }
 
-    /// Like [`Store::new`] but with an explicit `done.txt` path (e.g. from a
-    /// `DONE_FILE` env var that isn't a sibling of the todo file).
-    pub fn new_with_done(
+    /// Construct a merged two-file store for the TUI. `body` is the ordinary
+    /// todo file and `personal_body` is the dedicated `@Personal` file.
+    pub fn new_with_personal(
         file_path: PathBuf,
-        done_path: PathBuf,
+        personal_path: PathBuf,
         body: String,
+        personal_body: String,
         today: String,
     ) -> Self {
-        let archive = Archive::spawn_at(done_path);
-        Self::assemble(file_path, archive, body, today)
+        Self::assemble_with_personal(file_path, personal_path, body, personal_body, today)
     }
 
-    /// Construct a store, loading the sibling archive synchronously (no
-    /// background thread). Used by the one-shot CLI.
+    /// Construct a single-file store for the one-shot CLI.
     pub fn open_sync(file_path: PathBuf, body: String, today: String) -> Self {
-        let archive = Archive::load_sync(&file_path);
-        Self::assemble(file_path, archive, body, today)
+        Self::assemble(file_path, body, today)
     }
 
-    /// Like [`Store::open_sync`] but with an explicit `done.txt` path.
-    pub fn open_sync_with_done(
+    /// Synchronous counterpart to [`Store::new_with_personal`].
+    pub fn open_sync_with_personal(
         file_path: PathBuf,
-        done_path: PathBuf,
+        personal_path: PathBuf,
         body: String,
+        personal_body: String,
         today: String,
     ) -> Self {
-        let archive = Archive::load_sync_at(done_path);
-        Self::assemble(file_path, archive, body, today)
+        Self::assemble_with_personal(file_path, personal_path, body, personal_body, today)
     }
 
-    fn assemble(file_path: PathBuf, archive: Archive, body: String, today: String) -> Self {
+    fn assemble(file_path: PathBuf, body: String, today: String) -> Self {
         let tasks = todo::parse_file(&body);
         Self {
             tasks,
             history: History::default(),
-            archive,
             file_path,
             last_disk: body,
+            personal_file: None,
+            today,
+        }
+    }
+
+    fn assemble_with_personal(
+        file_path: PathBuf,
+        personal_path: PathBuf,
+        body: String,
+        personal_body: String,
+        today: String,
+    ) -> Self {
+        let mut tasks = todo::parse_file(&body);
+        tasks.extend(todo::parse_file(&personal_body));
+        Self {
+            tasks,
+            history: History::default(),
+            file_path,
+            last_disk: body,
+            personal_file: Some(PersonalFile {
+                path: personal_path,
+                last_disk: personal_body,
+            }),
             today,
         }
     }
 
     pub fn tasks(&self) -> &[Task] {
         &self.tasks
-    }
-
-    pub fn archive(&self) -> &Archive {
-        &self.archive
     }
 
     pub fn today(&self) -> &str {
@@ -106,14 +126,25 @@ impl Store {
         &self.file_path
     }
 
+    pub fn personal_file_path(&self) -> Option<&Path> {
+        self.personal_file.as_ref().map(|file| file.path.as_path())
+    }
+
     /// Cloned `raw` for the task at `abs`, or `None` if out of range.
     pub fn task_raw(&self, abs: usize) -> Option<String> {
         self.tasks.get(abs).map(|t| t.raw.clone())
     }
 
-    /// True when at least one live task is marked done.
-    pub fn has_completed(&self) -> bool {
-        self.tasks.iter().any(|t| t.done)
+    /// Direct-edit text with durable internal bookkeeping removed. Saving the
+    /// edit stamps and restores the metadata through the normal mutation path.
+    pub fn task_editable_raw(&self, abs: usize) -> Option<String> {
+        self.tasks.get(abs).map(Task::editable_raw)
+    }
+
+    /// Direct-edit draft text with creation and internal modification dates
+    /// hidden. The save path reattaches the preserved creation date.
+    pub fn task_editor_raw(&self, abs: usize) -> Option<String> {
+        self.tasks.get(abs).map(Task::editor_raw)
     }
 
     /// Update the cached "today". Returns `true` iff the value changed, so the

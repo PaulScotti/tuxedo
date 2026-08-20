@@ -1,7 +1,7 @@
 //! Natural-language parser for the add-todo draft.
 //!
 //! When the user types prose into the add buffer ("Pay rent monthly on the
-//! first, show 3 days before due, project home"), this module extracts the
+//! first, show 3 days before due, context home"), this module extracts the
 //! structured todo.txt metadata so the caller can rewrite the buffer into
 //! canonical form for the user to review.
 //!
@@ -28,7 +28,6 @@ pub struct ParsedNl {
     pub due: Option<NaiveDate>,
     pub rec: Option<String>,
     pub threshold: Option<String>,
-    pub projects: Vec<String>,
     pub contexts: Vec<String>,
     pub priority: Option<char>,
 }
@@ -40,8 +39,7 @@ pub struct ParsedNl {
 ///    that means the user (or a previous NL rewrite) already produced
 ///    canonical form, so leave it alone.
 /// 2. The buffer must contain at least one trigger word (date words,
-///    weekdays, months, recurrence vocabulary, `before`, `project`,
-///    `context`, …).
+///    weekdays, months, recurrence vocabulary, `before`, `context`, …).
 pub fn looks_like_natural_language(text: &str) -> bool {
     if has_kv_token(text, "due") || has_kv_token(text, "rec") || has_kv_token(text, "t") {
         return false;
@@ -57,11 +55,16 @@ pub fn try_parse(text: &str, today: NaiveDate) -> Option<ParsedNl> {
     let mut parsed = ParsedNl::default();
 
     pass_leading_priority(&mut scratch, &mut parsed);
-    pass_sigiled(&mut scratch, &mut parsed);
+    pass_context_tokens(&mut scratch, &mut parsed);
     pass_threshold(&mut scratch, &mut parsed);
     let weekday_hint = pass_recurrence(&mut scratch, &mut parsed);
     pass_date(&mut scratch, &mut parsed, today, weekday_hint);
-    pass_project_context(&mut scratch, &mut parsed);
+    // A recurrence defines how later occurrences advance. Seed the first one
+    // today unless the phrase supplied a more specific starting/due date.
+    if parsed.rec.is_some() && parsed.due.is_none() {
+        parsed.due = Some(today);
+    }
+    pass_context_prose(&mut scratch, &mut parsed);
     pass_priority(&mut scratch, &mut parsed);
     pass_waiting_priority(&scratch, &mut parsed);
 
@@ -70,14 +73,13 @@ pub fn try_parse(text: &str, today: NaiveDate) -> Option<ParsedNl> {
     let extracted = parsed.due.is_some()
         || parsed.rec.is_some()
         || parsed.threshold.is_some()
-        || !parsed.projects.is_empty()
         || !parsed.contexts.is_empty()
         || parsed.priority.is_some();
     if extracted { Some(parsed) } else { None }
 }
 
 /// Serialize a parsed result back to a canonical todo.txt line. Token order
-/// is fixed: `(P) body +proj… @ctx… due:… rec:… t:…`. An empty body falls
+/// is fixed: `(P) body @ctx… due:… rec:… t:…`. An empty body falls
 /// back to `"todo"` so the result is always a well-formed task — the caller
 /// is expected to flash a hint so the user knows to fix the body.
 pub fn format_as_todo_txt(p: &ParsedNl) -> String {
@@ -93,10 +95,6 @@ pub fn format_as_todo_txt(p: &ParsedNl) -> String {
         out.push_str("todo");
     } else {
         out.push_str(body);
-    }
-    for proj in &p.projects {
-        out.push_str(" +");
-        out.push_str(proj);
     }
     for ctx in &p.contexts {
         out.push_str(" @");
@@ -173,8 +171,6 @@ fn contains_trigger(text: &str) -> bool {
         "yearly",
         "annually",
         // prose markers
-        "project",
-        "proj",
         "context",
         "ctx",
         "priority",
@@ -368,20 +364,17 @@ fn pass_leading_priority(scratch: &mut Scratch, p: &mut ParsedNl) {
 }
 
 // ---------------------------------------------------------------------------
-// Pass 1: sigiled tokens (+proj, @ctx)
+// Pass 1: sigiled context tokens (@ctx)
 // ---------------------------------------------------------------------------
 
-fn pass_sigiled(scratch: &mut Scratch, p: &mut ParsedNl) {
+fn pass_context_tokens(scratch: &mut Scratch, p: &mut ParsedNl) {
     let words = scratch.word_cache.clone();
     for (s, e) in words {
         if !scratch.is_live(s, e) {
             continue;
         }
         let tok = scratch.word_orig((s, e));
-        if let Some(name) = tok.strip_prefix('+') {
-            push_unique(&mut p.projects, name);
-            scratch.mark(s, e);
-        } else if let Some(name) = tok.strip_prefix('@') {
+        if let Some(name) = tok.strip_prefix('@') {
             push_unique(&mut p.contexts, name);
             scratch.mark(s, e);
         }
@@ -972,10 +965,10 @@ fn parse_day_ordinal(s: &str) -> Option<u32> {
 }
 
 // ---------------------------------------------------------------------------
-// Pass 5: project / context prose
+// Pass 5: context prose
 // ---------------------------------------------------------------------------
 
-fn pass_project_context(scratch: &mut Scratch, p: &mut ParsedNl) {
+fn pass_context_prose(scratch: &mut Scratch, p: &mut ParsedNl) {
     let words = scratch.word_cache.clone();
     let mut i = 0;
     while i < words.len() {
@@ -984,9 +977,8 @@ fn pass_project_context(scratch: &mut Scratch, p: &mut ParsedNl) {
             continue;
         }
         let w = scratch.word_lc(words[i]);
-        let is_project = w == "project" || w == "proj";
         let is_context = w == "context" || w == "ctx";
-        if !is_project && !is_context {
+        if !is_context {
             i += 1;
             continue;
         }
@@ -1023,11 +1015,7 @@ fn pass_project_context(scratch: &mut Scratch, p: &mut ParsedNl) {
         }
         let end_byte = words[name_idx].1;
         scratch.mark(words[start_word].0, end_byte);
-        if is_project {
-            push_unique(&mut p.projects, &name);
-        } else {
-            push_unique(&mut p.contexts, &name);
-        }
+        push_unique(&mut p.contexts, &name);
         i = name_idx + 1;
     }
 }
@@ -1137,13 +1125,12 @@ mod tests {
     #[test]
     fn parses_user_example() {
         let today = d("2026-05-11");
-        let input = "Pay rent monthly on the first of the month, show the todo 3 days before the due date. It's part of project home and context bank";
+        let input = "Pay rent monthly on the first of the month, show the todo 3 days before the due date. It's in context bank";
         let parsed = try_parse(input, today).unwrap();
         assert_eq!(parsed.body, "Pay rent");
         assert_eq!(parsed.due, Some(d("2026-06-01")));
         assert_eq!(parsed.rec.as_deref(), Some("+1m"));
         assert_eq!(parsed.threshold.as_deref(), Some("-3d"));
-        assert_eq!(parsed.projects, vec!["home".to_string()]);
         assert_eq!(parsed.contexts, vec!["bank".to_string()]);
         assert_eq!(parsed.priority, None);
     }
@@ -1151,10 +1138,10 @@ mod tests {
     #[test]
     fn formats_user_example_canonically() {
         let today = d("2026-05-11");
-        let input = "Pay rent monthly on the first of the month, show the todo 3 days before the due date. It's part of project home and context bank";
+        let input = "Pay rent monthly on the first of the month, show the todo 3 days before the due date. It's in context bank";
         let parsed = try_parse(input, today).unwrap();
         let out = format_as_todo_txt(&parsed);
-        assert_eq!(out, "Pay rent +home @bank due:2026-06-01 rec:+1m t:-3d");
+        assert_eq!(out, "Pay rent @bank due:2026-06-01 rec:+1m t:-3d");
     }
 
     #[test]
@@ -1181,15 +1168,10 @@ mod tests {
     #[test]
     fn parses_call_mom_every_week_starting_friday() {
         let today = d("2026-05-11"); // Monday
-        let parsed = try_parse(
-            "Call mom every week starting Friday for project family",
-            today,
-        )
-        .unwrap();
+        let parsed = try_parse("Call mom every week starting Friday", today).unwrap();
         assert_eq!(parsed.body, "Call mom");
         assert_eq!(parsed.rec.as_deref(), Some("+1w"));
         assert_eq!(parsed.due, Some(d("2026-05-15"))); // next Friday
-        assert_eq!(parsed.projects, vec!["family".to_string()]);
     }
 
     #[test]
@@ -1199,9 +1181,8 @@ mod tests {
         // "Annual" stays in body: we only treat "annually" as a recurrence
         // trigger ("Annual review" reads as an adjective). "due" is consumed
         // as the date marker so it doesn't survive into the body.
-        assert_eq!(parsed.body, "Annual review");
+        assert_eq!(parsed.body, "Annual review +work");
         assert_eq!(parsed.due, Some(d("2027-04-15"))); // April 15 already past this year
-        assert_eq!(parsed.projects, vec!["work".to_string()]);
         assert_eq!(parsed.contexts, vec!["office".to_string()]);
         assert_eq!(parsed.rec, None);
     }
@@ -1251,7 +1232,7 @@ mod tests {
     fn idempotent_on_canonical_form() {
         let today = d("2026-05-11");
         let parsed = try_parse(
-            "Pay rent monthly on the first, show 3 days before due, project home",
+            "Pay rent monthly on the first, show 3 days before due",
             today,
         )
         .unwrap();
@@ -1276,12 +1257,12 @@ mod tests {
     }
 
     #[test]
-    fn daily_standup_has_rec_no_due() {
+    fn daily_standup_starts_due_today() {
         let today = d("2026-05-11");
         let parsed = try_parse("daily standup", today).unwrap();
         assert_eq!(parsed.body, "standup");
         assert_eq!(parsed.rec.as_deref(), Some("+1d"));
-        assert_eq!(parsed.due, None);
+        assert_eq!(parsed.due, Some(today));
     }
 
     #[test]
@@ -1289,6 +1270,7 @@ mod tests {
         let today = d("2026-05-11");
         let parsed = try_parse("Standup every business day", today).unwrap();
         assert_eq!(parsed.rec.as_deref(), Some("+1b"));
+        assert_eq!(parsed.due, Some(today));
         assert_eq!(parsed.body, "Standup");
     }
 
@@ -1302,7 +1284,7 @@ mod tests {
     }
 
     #[test]
-    fn multiple_projects_collected() {
+    fn project_phrases_remain_literal_task_text() {
         let today = d("2026-05-11");
         let parsed = try_parse(
             "Plan offsite tomorrow for project home and project rentals",
@@ -1310,29 +1292,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            parsed.projects,
-            vec!["home".to_string(), "rentals".to_string()]
+            parsed.body,
+            "Plan offsite for project home and project rentals"
+        );
+        assert_eq!(
+            format_as_todo_txt(&parsed),
+            "Plan offsite for project home and project rentals due:2026-05-12"
         );
     }
 
     #[test]
-    fn invalid_project_name_left_in_body() {
-        // "project two words" has "two" as the candidate name. Valid tag name
-        // (no spaces in "two"), so we'd actually consume "project two" — the
-        // bare word "words" remains. This is the documented behavior.
+    fn project_words_alone_do_not_trigger_rewriting() {
         let today = d("2026-05-11");
-        let parsed = try_parse("Refactor tomorrow project two words", today).unwrap();
-        assert_eq!(parsed.projects, vec!["two".to_string()]);
-        assert!(parsed.body.contains("words"));
+        assert!(!looks_like_natural_language("Refactor project two words"));
+        assert!(try_parse("Refactor project two words", today).is_none());
     }
 
     #[test]
-    fn sigiled_tokens_collected() {
+    fn context_tokens_are_collected_but_plus_words_stay_literal() {
         let today = d("2026-05-11");
         let parsed = try_parse("Buy milk tomorrow +groceries @store", today).unwrap();
-        assert_eq!(parsed.projects, vec!["groceries".to_string()]);
         assert_eq!(parsed.contexts, vec!["store".to_string()]);
-        assert_eq!(parsed.body, "Buy milk");
+        assert_eq!(parsed.body, "Buy milk +groceries");
+        assert_eq!(
+            format_as_todo_txt(&parsed),
+            "Buy milk +groceries @store due:2026-05-12"
+        );
     }
 
     #[test]

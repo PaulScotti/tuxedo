@@ -11,7 +11,11 @@ impl Store {
     /// loop and the CLI's mutating commands call [`Store::drain_inbox`]).
     pub fn reconcile(&mut self) -> Reconcile {
         let read = std::fs::read_to_string(&self.file_path);
-        self.apply_external_state(read)
+        let personal_read = self
+            .personal_file
+            .as_ref()
+            .map(|file| std::fs::read_to_string(&file.path));
+        self.apply_external_states(read, personal_read)
     }
 
     /// Decide what to do with a read result for the todo file. `NotFound`
@@ -19,17 +23,47 @@ impl Store {
     /// any other I/O error preserves in-memory tasks and signals the caller to
     /// abort, since persisting on top of an unverified file could overwrite
     /// content we couldn't read.
+    #[cfg(test)]
     pub(crate) fn apply_external_state(&mut self, read: std::io::Result<String>) -> Reconcile {
-        let on_disk = match read {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(_) => return Reconcile::ReadError,
+        let personal_read = self
+            .personal_file
+            .as_ref()
+            .map(|file| Ok(file.last_disk.clone()));
+        self.apply_external_states(read, personal_read)
+    }
+
+    fn apply_external_states(
+        &mut self,
+        read: std::io::Result<String>,
+        personal_read: Option<std::io::Result<String>>,
+    ) -> Reconcile {
+        let on_disk = match live_body_or_empty(read) {
+            Ok(body) => body,
+            Err(()) => return Reconcile::ReadError,
         };
-        if on_disk == self.last_disk {
+        let personal_on_disk = match personal_read {
+            Some(read) => match live_body_or_empty(read) {
+                Ok(body) => Some(body),
+                Err(()) => return Reconcile::ReadError,
+            },
+            None => None,
+        };
+        let personal_unchanged = match (&self.personal_file, &personal_on_disk) {
+            (Some(file), Some(body)) => file.last_disk == *body,
+            (None, None) => true,
+            _ => false,
+        };
+        if on_disk == self.last_disk && personal_unchanged {
             return Reconcile::Unchanged;
         }
         self.tasks = todo::parse_file(&on_disk);
+        if let Some(personal_body) = &personal_on_disk {
+            self.tasks.extend(todo::parse_file(personal_body));
+        }
         self.last_disk = on_disk;
+        if let (Some(file), Some(body)) = (self.personal_file.as_mut(), personal_on_disk) {
+            file.last_disk = body;
+        }
         self.history.clear();
         Reconcile::Reloaded
     }
@@ -57,7 +91,7 @@ impl Store {
             return DrainReport::default();
         }
 
-        // Coordinate with `tuxedo serve`'s POST handler (and other tuxedo
+        // Coordinate with the browser-workspace handler (and other tuxedo
         // instances). The lock spans the rename + read + cleanup.
         let _lock = match inbox::acquire_lock(&self.file_path) {
             Ok(l) => l,
@@ -93,13 +127,20 @@ impl Store {
         };
         let mut new_tasks: Vec<todo::Task> = Vec::new();
         let mut skipped = 0usize;
+        let modified_date = self.today.clone();
         for line in staging_body.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
             match inbox::canonicalize_line(trimmed, today) {
-                Ok(task) => new_tasks.push(task),
+                Ok(mut task) => {
+                    if task.set_modified_date(&modified_date).is_ok() {
+                        new_tasks.push(task);
+                    } else {
+                        skipped += 1;
+                    }
+                }
                 Err(_) => skipped += 1,
             }
         }
@@ -120,11 +161,8 @@ impl Store {
         self.push_history();
         let merged = new_tasks.len();
         self.tasks.extend(new_tasks);
-        let body = todo::serialize(&self.tasks);
-        match todo::write_atomic(&self.file_path, &body) {
-            Ok(()) => {
-                self.last_disk = body;
-            }
+        match self.persist() {
+            Ok(()) => {}
             Err(e) => {
                 // Roll back the in-memory append; leave staging for retry.
                 self.tasks.truncate(self.tasks.len() - merged);
@@ -146,6 +184,14 @@ impl Store {
             skipped,
             error: None,
         }
+    }
+}
+
+fn live_body_or_empty(read: std::io::Result<String>) -> Result<String, ()> {
+    match read {
+        Ok(body) => Ok(body),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(_) => Err(()),
     }
 }
 
@@ -250,6 +296,12 @@ mod tests {
         assert!(store.tasks()[1].raw.contains("Buy milk"));
         assert_eq!(store.tasks()[1].due.as_deref(), Some("2026-05-14"));
         assert!(store.tasks()[2].rec.is_some());
+        for task in &store.tasks()[1..] {
+            assert!(task.modified_date.is_none());
+            assert_eq!(task.inferred_modified_date(), Some("2026-05-13"));
+            assert!(!task.editable_raw().contains("modified:"));
+            assert!(!task.raw.contains("modified:"));
+        }
         let on_disk = std::fs::read_to_string(&todo_path).unwrap();
         assert!(on_disk.contains("Buy milk"));
         assert!(on_disk.contains("Call mom"));

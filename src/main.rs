@@ -15,7 +15,7 @@ use ratatui::layout::Rect;
 use std::io::Write;
 
 use tuxedo::action::Action;
-use tuxedo::app::{AddOutcome, App, CalendarTarget, DialogInputMode, Mode, OverlayKind, View};
+use tuxedo::app::{AddOutcome, App, CalendarTarget, ContextGroup, Mode, OverlayKind};
 use tuxedo::cli;
 use tuxedo::config::Config;
 use tuxedo::config_watcher;
@@ -25,7 +25,7 @@ use tuxedo::ui::hyperlinks;
 use tuxedo::{clipboard, todo, ui, update};
 
 const EVENT_POLL: Duration = Duration::from_millis(250);
-const DEFAULT_TUI_CONTEXT: &str = "Paul";
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
 
 fn main() -> Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -37,7 +37,7 @@ fn main() -> Result<()> {
     let arg = argv.first().cloned();
     // `start_mode` is `Welcome` only on a true first run (no target and no
     // ./todo.txt); every other entry opens straight into Normal.
-    let (path, start_mode) = match arg.as_deref() {
+    let (path, personal_path, start_mode) = match arg.as_deref() {
         Some("--help") | Some("-h") => {
             print_usage();
             return Ok(());
@@ -50,31 +50,50 @@ fn main() -> Result<()> {
             update::run()?;
             return Ok(());
         }
-        Some("--sample") => (cli::sample_path()?, Mode::Normal),
+        Some("--sample") => (cli::sample_path()?, None, Mode::Normal),
         Some(s) if s.starts_with('-') => {
             eprintln!("tuxedo: unknown option: {s}");
             eprintln!("try `tuxedo --help`");
             std::process::exit(2);
         }
-        _ => match cli::resolve_target(arg)? {
-            cli::Target::File(p) => (p, Mode::Normal),
-            // Open into the welcome prompt backed by an as-yet-uncreated
-            // ./todo.txt; `handle_welcome` materializes the file the user picks.
-            cli::Target::FirstRun => (std::path::PathBuf::from("todo.txt"), Mode::Welcome),
-        },
+        _ => {
+            if argv.len() > 2 {
+                eprintln!("tuxedo: expected at most TODO_FILE and PERSONAL_TODO_FILE");
+                eprintln!("try `tuxedo --help`");
+                std::process::exit(2);
+            }
+            let personal_path = argv
+                .get(1)
+                .cloned()
+                .map(std::path::PathBuf::from)
+                .map(cli::ensure_file)
+                .transpose()?;
+            match cli::resolve_target(arg)? {
+                cli::Target::File(p) => (p, personal_path, Mode::Normal),
+                // Open into the welcome prompt backed by an as-yet-uncreated
+                // ./todo.txt; `handle_welcome` materializes the file the user picks.
+                cli::Target::FirstRun => (
+                    std::path::PathBuf::from("todo.txt"),
+                    personal_path,
+                    Mode::Welcome,
+                ),
+            }
+        }
     };
+    if let Some(personal_path) = &personal_path
+        && std::fs::canonicalize(&path)? == std::fs::canonicalize(personal_path)?
+    {
+        return Err(anyhow::anyhow!(
+            "TODO_FILE and PERSONAL_TODO_FILE must be different files"
+        ));
+    }
     // A freshly-created file is empty; otherwise read it. We accept NotFound
     // (race with deletion between resolve_path and now) as "empty file" but
     // refuse to silently swallow other IO errors — an unreadable or non-UTF-8
     // file would otherwise present as an empty editor that, on first save,
     // overwrites the user's data.
-    let body = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            return Err(e).with_context(|| format!("reading {}", path.display()));
-        }
-    };
+    let body = read_task_file(&path)?;
+    let personal_body = personal_path.as_deref().map(read_task_file).transpose()?;
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let cfg = Config::load();
     let keybinds = KeyBindings::load();
@@ -91,8 +110,15 @@ fn main() -> Result<()> {
             Vec::new()
         }
     };
-    let done = cli::done_path(&path);
-    let mut app_state = App::new_with_done(path.clone(), done, body, today, cfg);
+    let mut app_state = match (personal_path, personal_body) {
+        (Some(personal_path), Some(personal_body)) => {
+            App::new_with_personal(path.clone(), personal_path, body, personal_body, today, cfg)
+        }
+        _ => App::new(path.clone(), body, today, cfg),
+    };
+    app_state
+        .ensure_personal_partition()
+        .context("separating @Personal tasks into the personal todo file")?;
     apply_tui_startup_defaults(&mut app_state);
     app_state.config_path = Config::path();
     app_state.mode = start_mode;
@@ -121,17 +147,11 @@ fn main() -> Result<()> {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let title = ui::title::terminal_title(&path, home.as_deref(), ui::title::DEFAULT_BUDGET);
     let _ = crossterm::execute!(io::stdout(), crossterm::terminal::SetTitle(title));
-    let mouse_capture = mouse_capture_enabled();
-    app_state.set_mouse_capture_enabled(mouse_capture);
-    if mouse_capture && apply_terminal_mouse_capture(true).is_err() {
-        app_state.set_mouse_capture_enabled(false);
+    if apply_terminal_mouse_capture(true).is_err() {
         app_state.flash("mouse capture unavailable");
     }
     let result = run(terminal, &mut app_state, &keybinds, config_rx);
-    if app_state.mouse_capture_enabled() {
-        let _ = apply_terminal_mouse_capture(false);
-        app_state.set_mouse_capture_enabled(false);
-    }
+    let _ = apply_terminal_mouse_capture(false);
     ratatui::restore();
     // Clear the title on exit so the shell retitles on its next prompt rather
     // than leaving `tuxedo …` behind.
@@ -147,21 +167,8 @@ fn main() -> Result<()> {
     result
 }
 
-fn mouse_capture_enabled() -> bool {
-    std::env::var("TUXEDO_MOUSE_CAPTURE")
-        .ok()
-        .is_some_and(|v| matches_bool_on(&v))
-}
-
-fn matches_bool_on(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
 fn apply_tui_startup_defaults(app: &mut App) {
-    app.set_context_filter(Some(DEFAULT_TUI_CONTEXT.to_string()));
+    app.set_context_group_filter(Some(ContextGroup::PaulPersonal));
 }
 
 fn apply_terminal_mouse_capture(enabled: bool) -> io::Result<()> {
@@ -174,7 +181,7 @@ fn apply_terminal_mouse_capture(enabled: bool) -> io::Result<()> {
 }
 
 fn print_usage() {
-    println!("usage: tuxedo [FILE]                 launch the TUI");
+    println!("usage: tuxedo [TODO_FILE [PERSONAL_TODO_FILE]]  launch the TUI");
     println!("       tuxedo <command> [args]       run a one-shot command");
     println!("       tuxedo update");
     println!();
@@ -182,12 +189,14 @@ fn print_usage() {
     println!("prompts to create ./todo.txt here or open a sample todo.txt, in");
     println!("the interactive TUI.");
     println!();
-    println!("Inside the TUI, press `s` to expose a phone-friendly capture");
-    println!("endpoint on your LAN and show a QR code for it. Captures land");
-    println!("in a sibling inbox.txt that the TUI merges on the next poll.");
+    println!("Inside the TUI, press `s` to open a phone-friendly task");
+    println!("workspace on your LAN and show a QR code for it.");
     println!();
     println!("Commands (task numbers are 1-based file lines, as shown by `list`):");
     println!("  add, a TEXT...            add a task (natural-language dates supported)");
+    println!("  subtask N TEXT...         add a nested task beneath task N");
+    println!("  indent N                  make task N a child of its previous sibling");
+    println!("  outdent N                 move task N one level toward the root");
     println!("  append, app N TEXT...     append text to task N");
     println!("  prepend, prep N TEXT...   prepend text to task N");
     println!("  replace N TEXT...         replace task N");
@@ -195,14 +204,9 @@ fn print_usage() {
     println!("  depri, dp N...            remove priority from task N");
     println!("  done, do N...             mark task N complete");
     println!("  del, rm N [TERM]          delete task N (prompts; -f to force), or remove TERM");
-    println!("  archive                   move completed tasks to done.txt");
-    println!("  list, ls [TERM...]        list tasks (TERM: +project @context or text)");
-    println!("  listall, lsa [TERM...]    list todo.txt and done.txt");
+    println!("  list, ls [TERM...]        list tasks (TERM: @context or text)");
     println!("  listpri, lsp [PRIORITY]   list prioritized tasks");
-    println!("  listproj, lsprj           list +projects");
     println!("  listcon, lsc              list @contexts");
-    println!("  projects-ai plan|apply    plan/apply Terra task organization");
-    println!("  projects-ai refresh [JSON] stage Terra portfolio suggestions");
     println!("  site sync                 generate/push the static tasks website");
     println!("  update                    print instructions for upgrading tuxedo");
     println!();
@@ -214,9 +218,41 @@ fn print_usage() {
     println!("      --sample     open the sample todo.txt in the TUI");
     println!();
     println!("Environment:");
-    println!("  TODO_DIR     directory holding todo.txt / done.txt");
+    println!("  TODO_DIR     directory holding todo.txt");
     println!("  TODO_FILE    path to the todo file (default $TODO_DIR/todo.txt)");
-    println!("  DONE_FILE    path to the archive file (default sibling done.txt)");
+}
+
+fn read_task_file(path: &std::path::Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(body) => Ok(body),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClickTarget {
+    Task(usize),
+    EditDue(usize),
+}
+
+#[derive(Default)]
+struct ClickTracker {
+    last: Option<(ClickTarget, Instant)>,
+}
+
+impl ClickTracker {
+    fn register(&mut self, target: ClickTarget, now: Instant) -> bool {
+        let double = self.last.is_some_and(|(last, at)| {
+            last == target && now.saturating_duration_since(at) <= DOUBLE_CLICK_WINDOW
+        });
+        self.last = if double { None } else { Some((target, now)) };
+        double
+    }
+
+    fn clear(&mut self) {
+        self.last = None;
+    }
 }
 
 fn run(
@@ -226,16 +262,11 @@ fn run(
     config_rx: Option<mpsc::Receiver<()>>,
 ) -> Result<()> {
     let mut dirty = true;
+    let mut clicks = ClickTracker::default();
     while !app.should_quit {
         // Pick up midnight rollover so threshold-hidden tasks reveal
         // themselves without requiring an app restart.
         if app.refresh_today(chrono::Local::now().format("%Y-%m-%d").to_string()) {
-            dirty = true;
-        }
-        // Drain the startup archive loader (and pick up external edits to
-        // done.txt). Non-blocking: the first frame can render todo.txt
-        // before the archive read completes.
-        if app.poll_archive() {
             dirty = true;
         }
         // Pick up the update-check result so the status-bar indicator can
@@ -243,7 +274,7 @@ fn run(
         if app.poll_update_check() {
             dirty = true;
         }
-        if app.poll_ai_projects() {
+        if app.poll_task_commands() {
             dirty = true;
         }
         if poll_config_reload(app, &config_rx) {
@@ -287,15 +318,6 @@ fn run(
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     handle_key(app, key, keybinds);
-                    if let Some(path) = app.take_pending_editor_path() {
-                        let mouse_capture = app.mouse_capture_enabled();
-                        if let Err(error) = open_path_in_editor(&path, mouse_capture) {
-                            app.flash(format!("note editor failed: {error}"));
-                        }
-                        // The alternate screen was recreated, so invalidate
-                        // ratatui's cached terminal contents before redraw.
-                        terminal.clear()?;
-                    }
                     dirty = true;
                 }
                 Event::Mouse(mouse) => {
@@ -306,7 +328,7 @@ fn run(
                         width: size.width,
                         height: size.height,
                     };
-                    if handle_mouse(app, mouse, area) {
+                    if handle_mouse(app, mouse, area, &mut clicks, Instant::now()) {
                         dirty = true;
                     }
                 }
@@ -331,117 +353,6 @@ fn run(
         }
     }
     Ok(())
-}
-
-fn open_path_in_editor(path: &std::path::Path, mouse_capture: bool) -> Result<()> {
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| "nvim".to_string());
-    let parts = parse_editor_command(&editor)?;
-    let (program, args) = parts
-        .split_first()
-        .ok_or_else(|| anyhow::anyhow!("VISUAL/EDITOR is empty"))?;
-
-    if mouse_capture {
-        let _ = apply_terminal_mouse_capture(false);
-    }
-    ratatui::restore();
-    let status = std::process::Command::new(program)
-        .args(args)
-        .arg(path)
-        .status()
-        .with_context(|| format!("failed to launch editor `{program}`"));
-
-    // Always restore the TUI before propagating editor launch/exit errors.
-    ratatui::crossterm::terminal::enable_raw_mode()?;
-    ratatui::crossterm::execute!(
-        io::stdout(),
-        ratatui::crossterm::terminal::EnterAlternateScreen,
-        ratatui::crossterm::cursor::Hide
-    )?;
-    if mouse_capture {
-        apply_terminal_mouse_capture(true)?;
-    }
-
-    let status = status?;
-    if !status.success() {
-        anyhow::bail!("editor exited with {status}");
-    }
-    Ok(())
-}
-
-/// Split VISUAL/EDITOR without invoking a shell. Supports the quoting needed
-/// for common values such as `code --wait` and paths containing spaces while
-/// avoiding shell expansion or command substitution.
-fn parse_editor_command(value: &str) -> Result<Vec<String>> {
-    #[derive(Clone, Copy)]
-    enum Quote {
-        None,
-        Single,
-        Double,
-    }
-    let mut quote = Quote::None;
-    let mut escaped = false;
-    let mut token_started = false;
-    let mut current = String::new();
-    let mut parts = Vec::new();
-    for ch in value.chars() {
-        if escaped {
-            current.push(ch);
-            token_started = true;
-            escaped = false;
-            continue;
-        }
-        match quote {
-            Quote::Single => {
-                if ch == '\'' {
-                    quote = Quote::None;
-                } else {
-                    current.push(ch);
-                }
-                token_started = true;
-            }
-            Quote::Double => match ch {
-                '"' => quote = Quote::None,
-                '\\' => escaped = true,
-                _ => current.push(ch),
-            },
-            Quote::None => match ch {
-                '\'' => {
-                    quote = Quote::Single;
-                    token_started = true;
-                }
-                '"' => {
-                    quote = Quote::Double;
-                    token_started = true;
-                }
-                '\\' => {
-                    escaped = true;
-                    token_started = true;
-                }
-                _ if ch.is_whitespace() => {
-                    if token_started {
-                        parts.push(std::mem::take(&mut current));
-                        token_started = false;
-                    }
-                }
-                _ => {
-                    current.push(ch);
-                    token_started = true;
-                }
-            },
-        }
-    }
-    if escaped || !matches!(quote, Quote::None) {
-        anyhow::bail!("malformed quotes in VISUAL/EDITOR");
-    }
-    if token_started {
-        parts.push(current);
-    }
-    if parts.first().is_none_or(|program| program.is_empty()) {
-        anyhow::bail!("VISUAL/EDITOR is empty");
-    }
-    Ok(parts)
 }
 
 fn poll_config_reload(app: &mut App, rx: &Option<mpsc::Receiver<()>>) -> bool {
@@ -485,18 +396,18 @@ fn handle_key(app: &mut App, key: KeyEvent, keybinds: &KeyBindings) {
     if !app.check_external_changes() {
         return;
     }
+    if app.pending_nest_source().is_some() {
+        handle_pending_nest_key(app, key);
+        return;
+    }
     match app.mode {
         Mode::Insert => handle_insert(app, key),
         Mode::Search => handle_search(app, key),
         Mode::Help => handle_help(app, key),
         Mode::Settings => handle_settings(app, key),
-        Mode::PromptProject | Mode::PromptContext | Mode::PromptSaveFilter => {
-            handle_prompt(app, key)
-        }
-        Mode::PickProject | Mode::PickContext | Mode::PickSavedFilter => handle_pick(app, key),
+        Mode::PromptContext | Mode::PromptSaveFilter => handle_prompt(app, key),
+        Mode::PickContext | Mode::PickSavedFilter => handle_pick(app, key),
         Mode::PickTheme => handle_pick_theme(app, key),
-        Mode::ProjectDashboard => handle_project_dashboard(app, key),
-        Mode::ProjectEdit => handle_project_edit(app, key),
         Mode::CommandPalette => handle_command_palette(app, key),
         Mode::Share => handle_share(app, key),
         Mode::Welcome => handle_welcome(app, key),
@@ -504,7 +415,32 @@ fn handle_key(app: &mut App, key: KeyEvent, keybinds: &KeyBindings) {
     }
 }
 
-fn handle_mouse(app: &mut App, mouse: MouseEvent, screen: Rect) -> bool {
+fn handle_pending_nest_key(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Down => {
+            let len = app.visible_indices().len();
+            if len > 0 {
+                app.cursor = (app.cursor + 1).min(len - 1);
+            }
+        }
+        KeyCode::Char('k') | KeyCode::Up => app.cursor = app.cursor.saturating_sub(1),
+        KeyCode::Enter => {
+            if let Some(parent_abs) = app.cur_abs() {
+                app.nest_pending_under(parent_abs);
+            }
+        }
+        KeyCode::Esc => app.cancel_pending_nest(),
+        _ => {}
+    }
+}
+
+fn handle_mouse(
+    app: &mut App,
+    mouse: MouseEvent,
+    screen: Rect,
+    clicks: &mut ClickTracker,
+    now: Instant,
+) -> bool {
     let actionable = matches!(
         mouse.kind,
         MouseEventKind::Down(MouseButton::Left)
@@ -519,14 +455,82 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, screen: Rect) -> bool {
         return true;
     }
 
+    if app.pending_nest_source().is_some() {
+        clicks.clear();
+        return match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(parent_abs) = clicked_task_abs(app, mouse.column, mouse.row, screen) {
+                    app.nest_pending_under(parent_abs);
+                    true
+                } else {
+                    false
+                }
+            }
+            MouseEventKind::ScrollUp => handle_scroll(app, false),
+            MouseEventKind::ScrollDown => handle_scroll(app, true),
+            _ => false,
+        };
+    }
+
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            handle_click(app, mouse.column, mouse.row, screen)
+            let target = clicked_task_abs(app, mouse.column, mouse.row, screen)
+                .map(ClickTarget::Task)
+                .or_else(|| {
+                    clicked_edit_due_token(app, mouse.column, mouse.row, screen)
+                        .map(ClickTarget::EditDue)
+                });
+            let changed = handle_click(app, mouse.column, mouse.row, screen);
+            if let Some(target) = target {
+                if clicks.register(target, now) {
+                    match target {
+                        ClickTarget::Task(_) if app.mode != Mode::Visual => {
+                            apply_action(app, Action::BeginEdit);
+                            return true;
+                        }
+                        ClickTarget::EditDue(_) if app.mode == Mode::Insert => {
+                            app.open_calendar(CalendarTarget::Due);
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                clicks.clear();
+            }
+            changed
         }
-        MouseEventKind::ScrollUp => handle_scroll(app, false),
-        MouseEventKind::ScrollDown => handle_scroll(app, true),
+        MouseEventKind::ScrollUp => {
+            clicks.clear();
+            handle_scroll(app, false)
+        }
+        MouseEventKind::ScrollDown => {
+            clicks.clear();
+            handle_scroll(app, true)
+        }
         _ => false,
     }
+}
+
+fn clicked_task_abs(app: &App, x: u16, y: u16, screen: Rect) -> Option<usize> {
+    if !matches!(app.mode, Mode::Normal | Mode::Visual | Mode::Search) {
+        return None;
+    }
+    let areas = ui::frame_areas(screen, app);
+    if !ui::contains(areas.center, x, y) {
+        return None;
+    }
+    let cursor = ui::list::hit_cursor(areas.center, app, x, y)?;
+    app.visible_indices().get(cursor).copied()
+}
+
+fn clicked_edit_due_token(app: &App, x: u16, y: u16, screen: Rect) -> Option<usize> {
+    if app.mode != Mode::Insert || app.selection.editing().is_none() {
+        return None;
+    }
+    let areas = ui::frame_areas(screen, app);
+    let dlg = ui::insert_dialog_rect(screen, areas.center, app);
+    ui::dialog::hit_edit_due_token(dlg, app, x, y)
 }
 
 fn handle_scroll(app: &mut App, down: bool) -> bool {
@@ -562,16 +566,12 @@ fn handle_scroll(app: &mut App, down: bool) -> bool {
             }
             _ => false,
         },
-        Mode::PromptProject | Mode::PromptContext if app.autocomplete_visible() => {
+        Mode::PromptContext if app.autocomplete_visible() => {
             app.autocomplete_step(down);
             true
         }
-        Mode::PickProject | Mode::PickContext | Mode::PickSavedFilter => {
+        Mode::PickContext | Mode::PickSavedFilter => {
             app.pick_step(down);
-            true
-        }
-        Mode::ProjectDashboard => {
-            app.project_dashboard_step(if down { 3 } else { -3 });
             true
         }
         Mode::Search | Mode::Normal | Mode::Visual => {
@@ -604,27 +604,11 @@ fn handle_click(app: &mut App, x: u16, y: u16, screen: Rect) -> bool {
         Mode::Settings => handle_settings_click(app, x, y, screen),
         Mode::CommandPalette => handle_command_palette_click(app, x, y, screen),
         Mode::PickTheme => handle_theme_picker_click(app, x, y, screen),
-        Mode::ProjectDashboard => handle_project_dashboard_click(app, x, y, screen),
-        Mode::ProjectEdit => {
-            // The project editor is keyboard-first once opened; clicking
-            // outside cancels back to the dashboard instead of leaking the
-            // click through to the task list beneath it.
-            let editor = ui::prompt_rect(screen);
-            if !ui::contains(editor, x, y) {
-                app.cancel_project_edit();
-            }
-            true
-        }
         Mode::Insert => handle_insert_click(app, x, y, screen),
-        Mode::PromptProject | Mode::PromptContext | Mode::PromptSaveFilter => {
-            handle_prompt_click(app, x, y, screen)
+        Mode::PromptContext | Mode::PromptSaveFilter => handle_prompt_click(app, x, y, screen),
+        Mode::Normal | Mode::Visual | Mode::PickContext | Mode::PickSavedFilter | Mode::Search => {
+            handle_main_click(app, x, y, screen)
         }
-        Mode::Normal
-        | Mode::Visual
-        | Mode::PickProject
-        | Mode::PickContext
-        | Mode::PickSavedFilter
-        | Mode::Search => handle_main_click(app, x, y, screen),
     }
 }
 
@@ -637,41 +621,32 @@ fn handle_main_click(app: &mut App, x: u16, y: u16, screen: Rect) -> bool {
         return true;
     }
 
-    if let Some(right) = areas.right
-        && app.project_display_for_filter().is_some()
-        && ui::project::hit_compact(right, x, y).is_some()
-    {
-        app.open_project_dashboard();
-        return true;
-    }
-
     if !ui::contains(areas.center, x, y) {
         return false;
     }
-    let hit = match app.view() {
-        View::List => ui::list::hit_cursor(areas.center, app, x, y),
-        View::Archive => ui::archive::hit_cursor(areas.center, app, x, y),
-    };
+    let hit = ui::list::hit_cursor(areas.center, app, x, y);
     if let Some(cursor) = hit {
         app.cursor = cursor;
         app.clamp_cursor();
+        // Clicking a search result means focus has moved from the search
+        // field back to the task list. Keep the active query, but restore
+        // normal task bindings so actions such as Tab work immediately.
+        if app.mode == Mode::Search {
+            app.mode = Mode::Normal;
+            app.draft_clear();
+        }
+        if app.mode == Mode::Visual
+            && let Some(abs) = app.cur_abs()
+        {
+            app.selection.toggle(abs);
+        }
         return true;
     }
     false
 }
 
 fn apply_filter_hit(app: &mut App, hit: ui::filters::FilterHit) {
-    if app.view() != View::List {
-        app.set_view(View::List);
-    }
     match hit {
-        ui::filters::FilterHit::Project(name) => {
-            // Project rows are entry points, not just filters: the first
-            // click must reveal the Big Picture even when the persisted
-            // detail-pane preference is off.
-            app.set_project_filter(Some(name));
-            app.open_project_dashboard();
-        }
         ui::filters::FilterHit::Context(name) => {
             if app.filter().context.as_deref() == Some(name.as_str()) {
                 app.set_context_filter(None);
@@ -765,7 +740,7 @@ fn handle_welcome_click(app: &mut App, x: u16, y: u16, screen: Rect) -> bool {
 
 fn handle_insert_click(app: &mut App, x: u16, y: u16, screen: Rect) -> bool {
     let areas = ui::frame_areas(screen, app);
-    let dlg = ui::insert_dialog_rect(screen, areas.center);
+    let dlg = ui::insert_dialog_rect(screen, areas.center, app);
     let Some(hit) = ui::dialog::hit_insert(dlg, screen, app, x, y) else {
         return false;
     };
@@ -785,6 +760,13 @@ fn apply_dialog_hit(app: &mut App, hit: ui::dialog::DialogHit) -> bool {
         ui::dialog::DialogHit::DraftCursor(byte) => {
             app.draft_move_to(byte);
         }
+        ui::dialog::DialogHit::EditTaskCursor(byte) => {
+            app.edit_task_move_to(byte);
+        }
+        ui::dialog::DialogHit::EditNotesCursor(byte) => {
+            app.edit_notes_move_to(byte);
+        }
+        ui::dialog::DialogHit::AddAlreadyDone => app.toggle_add_already_done(),
         ui::dialog::DialogHit::Autocomplete(idx) => {
             app.autocomplete_select(idx);
             app.autocomplete_accept();
@@ -829,9 +811,8 @@ fn handle_welcome(app: &mut App, key: KeyEvent) {
         },
         KeyCode::Char('s') => match cli::sample_path() {
             Ok(sample) => {
-                let done = cli::done_path(&sample);
                 let body = std::fs::read_to_string(&sample).unwrap_or_default();
-                app.open_file(sample, done, body);
+                app.open_file(sample, body);
                 app.mode = Mode::Normal;
             }
             Err(e) => app.flash(format!("could not open sample: {e}")),
@@ -880,55 +861,55 @@ impl EditAction {
     fn apply(self, app: &mut App) -> DraftEffect {
         match self {
             EditAction::Insert(c) => {
-                app.draft_insert_char(c);
+                app.input_insert_char(c);
                 DraftEffect::TextChanged
             }
             EditAction::DeleteBackward => {
-                app.draft_backspace();
+                app.input_backspace();
                 DraftEffect::TextChanged
             }
             EditAction::DeleteForward => {
-                app.draft_delete_forward();
+                app.input_delete_forward();
                 DraftEffect::TextChanged
             }
             EditAction::DeleteWordBackward => {
-                app.draft_delete_word_backward();
+                app.input_delete_word_backward();
                 DraftEffect::TextChanged
             }
             EditAction::DeleteWordForward => {
-                app.draft_delete_word_forward();
+                app.input_delete_word_forward();
                 DraftEffect::TextChanged
             }
             EditAction::KillToStart => {
-                app.draft_kill_to_start();
+                app.input_kill_to_start();
                 DraftEffect::TextChanged
             }
             EditAction::KillToEnd => {
-                app.draft_kill_to_end();
+                app.input_kill_to_end();
                 DraftEffect::TextChanged
             }
             EditAction::MoveLeft => {
-                app.draft_left();
+                app.input_left();
                 DraftEffect::CursorMoved
             }
             EditAction::MoveRight => {
-                app.draft_right();
+                app.input_right();
                 DraftEffect::CursorMoved
             }
             EditAction::MoveHome => {
-                app.draft_home();
+                app.input_home();
                 DraftEffect::CursorMoved
             }
             EditAction::MoveEnd => {
-                app.draft_end();
+                app.input_end();
                 DraftEffect::CursorMoved
             }
             EditAction::MoveWordForward => {
-                app.draft_word_forward();
+                app.input_word_forward();
                 DraftEffect::CursorMoved
             }
             EditAction::MoveWordBackward => {
-                app.draft_word_backward();
+                app.input_word_backward();
                 DraftEffect::CursorMoved
             }
         }
@@ -984,58 +965,7 @@ fn apply_to_draft(app: &mut App, key: KeyEvent) -> DraftEffect {
     }
 }
 
-fn handle_insert_normal(app: &mut App, key: KeyEvent) {
-    match key.code {
-        KeyCode::Enter => {
-            let outcome = if app.selection.editing().is_some() {
-                app.save_edit();
-                AddOutcome::Saved
-            } else {
-                app.add_from_draft()
-            };
-            if !matches!(outcome, AddOutcome::Parsed) {
-                app.mode = Mode::Normal;
-                app.draft_clear();
-                app.selection.exit_edit();
-            }
-        }
-        KeyCode::Esc => {
-            app.mode = Mode::Normal;
-            app.draft_clear();
-            app.selection.exit_edit();
-        }
-        KeyCode::Char('h') | KeyCode::Left => app.draft_left(),
-        KeyCode::Char('l') | KeyCode::Right => app.draft_right(),
-        KeyCode::Char('w') if app.chord.consume('d') => app.draft_delete_word_forward(),
-        KeyCode::Char('w') if app.chord.consume('c') => {
-            app.draft_delete_word_forward();
-            app.draft.set_input_mode(DialogInputMode::Insert);
-        }
-        KeyCode::Char('w') => app.draft_word_forward(),
-        KeyCode::Char('b') => app.draft_word_backward(),
-        KeyCode::Char('e') => app.draft_word_end(),
-        KeyCode::Char('d') => app.chord.arm('d'),
-        KeyCode::Char('c') => app.chord.arm('c'),
-        KeyCode::Char('x') => app.draft_delete_forward(),
-        KeyCode::Char('i') => app.draft.set_input_mode(DialogInputMode::Insert),
-        KeyCode::Char('a') => {
-            app.draft_right();
-            app.draft.set_input_mode(DialogInputMode::Insert);
-        }
-        KeyCode::Char('A') => {
-            app.draft_end();
-            app.draft.set_input_mode(DialogInputMode::Insert);
-        }
-        _ => {}
-    }
-}
-
 fn handle_insert(app: &mut App, key: KeyEvent) {
-    if app.draft.input_mode() == DialogInputMode::Normal {
-        handle_insert_normal(app, key);
-        return;
-    }
-
     // Metadata-picker overlays take precedence. Non-slash overlays fully
     // consume keys until accepted or cancelled; the slash menu intercepts
     // only its navigation keys and lets text editing flow through so the
@@ -1075,12 +1005,45 @@ fn handle_insert(app: &mut App, key: KeyEvent) {
         None => {}
     }
 
-    // Autocomplete bindings take precedence only while the popup is visible.
-    // Tab/Enter accept and suppress it until the next text mutation. Esc
-    // dismisses it but leaves Insert mode intact; a second Esc enters Normal.
+    // The direct editor has Task and Notes fields. Tab moves between them and
+    // Enter saves from either one. Notes deliberately bypass todo.txt
+    // metadata completion so ordinary prose stays ordinary prose.
+    let editing = app.selection.editing().is_some();
+    if editing {
+        match key.code {
+            KeyCode::Tab => {
+                app.edit_step_field(false);
+                return;
+            }
+            KeyCode::BackTab => {
+                app.edit_step_field(true);
+                return;
+            }
+            KeyCode::Esc => {
+                app.mode = Mode::Normal;
+                app.finish_task_edit();
+                app.cancel_task_draft();
+                return;
+            }
+            KeyCode::Enter => {
+                app.save_edit();
+                app.mode = Mode::Normal;
+                app.cancel_task_draft();
+                app.finish_task_edit();
+                return;
+            }
+            _ if app.edit_field() == tuxedo::app::EditField::Notes => {
+                apply_to_draft(app, key);
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    // Tab accepts autocomplete while adding a new task.
     if app.autocomplete_visible() {
         match key.code {
-            KeyCode::Tab | KeyCode::Enter => {
+            KeyCode::Tab => {
                 app.autocomplete_accept();
                 app.draft.suppress_autocomplete();
                 return;
@@ -1093,12 +1056,43 @@ fn handle_insert(app: &mut App, key: KeyEvent) {
         }
     }
 
+    // New-task capture adds a third focusable control. Enter saves from Task
+    // or Notes, while Enter/Space on Already done toggles the checkbox without
+    // accidentally submitting the form.
+    if !editing {
+        match key.code {
+            KeyCode::Tab => {
+                app.edit_step_field(false);
+                return;
+            }
+            KeyCode::BackTab => {
+                app.edit_step_field(true);
+                return;
+            }
+            KeyCode::Enter | KeyCode::Char(' ')
+                if app.edit_field() == tuxedo::app::EditField::AlreadyDone =>
+            {
+                app.toggle_add_already_done();
+                return;
+            }
+            KeyCode::Enter | KeyCode::Esc => {}
+            _ if app.edit_field() == tuxedo::app::EditField::Notes => {
+                apply_to_draft(app, key);
+                return;
+            }
+            _ if app.edit_field() == tuxedo::app::EditField::AlreadyDone => return,
+            _ => {}
+        }
+    }
+
     match key.code {
         KeyCode::Esc => {
-            app.draft.set_input_mode(DialogInputMode::Normal);
+            app.mode = Mode::Normal;
+            app.cancel_task_draft();
+            app.selection.exit_edit();
         }
         KeyCode::Enter => {
-            let outcome = if app.selection.editing().is_some() {
+            let outcome = if editing {
                 app.save_edit();
                 AddOutcome::Saved
             } else {
@@ -1109,8 +1103,8 @@ fn handle_insert(app: &mut App, key: KeyEvent) {
             // they can review/edit before a second Enter saves.
             if !matches!(outcome, AddOutcome::Parsed) {
                 app.mode = Mode::Normal;
-                app.draft_clear();
-                app.selection.exit_edit();
+                app.cancel_task_draft();
+                app.finish_task_edit();
             }
         }
         _ => {
@@ -1305,81 +1299,6 @@ fn handle_pick_theme(app: &mut App, key: KeyEvent) {
     }
 }
 
-fn handle_project_dashboard(app: &mut App, key: KeyEvent) {
-    match key.code {
-        KeyCode::Esc | KeyCode::Char('q') => app.close_project_dashboard(),
-        KeyCode::Char('j') | KeyCode::Down => app.project_dashboard_step(1),
-        KeyCode::Char('k') | KeyCode::Up => app.project_dashboard_step(-1),
-        KeyCode::Char('g') => app.begin_project_goal_edit(),
-        KeyCode::Char('S') => app.begin_project_start_edit(),
-        KeyCode::Char('t') => app.begin_project_target_edit(),
-        KeyCode::Char('n') => app.begin_project_node_add(),
-        KeyCode::Char('e') | KeyCode::Enter => app.begin_project_node_edit(),
-        KeyCode::Char('s') => app.begin_project_node_start_edit(),
-        KeyCode::Char('d') => app.begin_project_node_end_edit(),
-        KeyCode::Char('<') => app.make_project_node_parallel(),
-        KeyCode::Char('>') => app.chain_project_node_after_previous(),
-        KeyCode::Char('A') => app.accept_project_suggestion(),
-        KeyCode::Char('X') => app.dismiss_project_suggestion(),
-        KeyCode::Char('a') => app.accept_project_node_suggestion(),
-        KeyCode::Char('x') => app.dismiss_project_node_suggestion(),
-        _ => {}
-    }
-}
-
-fn handle_project_edit(app: &mut App, key: KeyEvent) {
-    match key.code {
-        KeyCode::Esc => app.cancel_project_edit(),
-        KeyCode::Enter => app.save_project_edit(),
-        _ => {
-            apply_to_draft(app, key);
-        }
-    }
-}
-
-fn handle_project_dashboard_click(app: &mut App, x: u16, y: u16, screen: Rect) -> bool {
-    let Some(project) = app.project_display_for_dashboard() else {
-        app.close_project_dashboard();
-        return true;
-    };
-    let area = ui::frame_areas(screen, app).body;
-    let Some(hit) = ui::project::hit_dashboard(
-        area,
-        &project,
-        app.project_dashboard_cursor(),
-        app.project_dashboard_scroll(),
-        x,
-        y,
-    ) else {
-        return false;
-    };
-    match hit {
-        ui::project::ProjectHit::Open => {}
-        ui::project::ProjectHit::EditGoal => app.begin_project_goal_edit(),
-        ui::project::ProjectHit::EditStart => app.begin_project_start_edit(),
-        ui::project::ProjectHit::EditTarget => app.begin_project_target_edit(),
-        ui::project::ProjectHit::AddNode => app.begin_project_node_add(),
-        ui::project::ProjectHit::SelectNode(cursor) => app.set_project_dashboard_cursor(cursor),
-        ui::project::ProjectHit::EditNodeTitle(cursor) => {
-            app.set_project_dashboard_cursor(cursor);
-            app.begin_project_node_edit();
-        }
-        ui::project::ProjectHit::EditNodeStart(cursor) => {
-            app.set_project_dashboard_cursor(cursor);
-            app.begin_project_node_start_edit();
-        }
-        ui::project::ProjectHit::EditNodeEnd(cursor) => {
-            app.set_project_dashboard_cursor(cursor);
-            app.begin_project_node_end_edit();
-        }
-        ui::project::ProjectHit::AcceptProject => app.accept_project_suggestion(),
-        ui::project::ProjectHit::DismissProject => app.dismiss_project_suggestion(),
-        ui::project::ProjectHit::AcceptNode => app.accept_project_node_suggestion(),
-        ui::project::ProjectHit::DismissNode => app.dismiss_project_node_suggestion(),
-    }
-    true
-}
-
 fn handle_command_palette(app: &mut App, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     // List navigation. Plain j/k must type into the search box — the user
@@ -1452,10 +1371,6 @@ fn handle_autocomplete_keys(app: &mut App, key: KeyEvent) -> bool {
             app.autocomplete_step(false);
             true
         }
-        KeyCode::Esc => {
-            app.draft.suppress_autocomplete();
-            true
-        }
         _ => false,
     }
 }
@@ -1486,7 +1401,6 @@ fn handle_prompt(app: &mut App, key: KeyEvent) {
             app.draft_clear();
             app.mode = Mode::Normal;
             match prev_mode {
-                Mode::PromptProject => app.add_project_to_current(&value),
                 Mode::PromptContext => app.toggle_context_on_current(&value),
                 Mode::PromptSaveFilter => app.save_current_filter_as(&value),
                 _ => {}
@@ -1505,11 +1419,10 @@ fn handle_prompt(app: &mut App, key: KeyEvent) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NormalCommand {
     Action(Action),
-    SetPriority(char),
 }
 
 /// Map a single keystroke to a normal-mode command. Returns `None` when the
-/// keystroke is the *first* press of a chord (e.g. `g` of `gg`) or unknown —
+/// keystroke is the *first* press of a chord (for example, `d` of `dd`) or unknown —
 /// in both cases there is no immediate behavior to apply.
 ///
 /// Mutates the chord state because chord progress is part of interpreting
@@ -1525,144 +1438,47 @@ fn resolve_normal_key(
         None => {}
     }
 
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    if ctrl {
-        return match key.code {
-            KeyCode::Char('d') => Some(NormalCommand::Action(Action::HalfPageDown)),
-            KeyCode::Char('u') => Some(NormalCommand::Action(Action::HalfPageUp)),
-            KeyCode::Char('p') => Some(NormalCommand::Action(Action::OpenCommandPalette)),
-            _ => None,
-        };
+    // The default surface is deliberately compact. Everything else remains
+    // available from `:` or an explicit user key binding.
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return None;
     }
     Some(match key.code {
-        KeyCode::Char(c @ '1'..='9') => return Some(NormalCommand::SetPriority(c)),
-        KeyCode::Char('P') => return Some(NormalCommand::SetPriority('P')),
-        KeyCode::Char('W') => return Some(NormalCommand::SetPriority('W')),
         KeyCode::Char('q') => NormalCommand::Action(Action::Quit),
         KeyCode::Char('j') | KeyCode::Down => NormalCommand::Action(Action::CursorDown),
         KeyCode::Char('k') | KeyCode::Up => NormalCommand::Action(Action::CursorUp),
-        KeyCode::Char('G') => NormalCommand::Action(Action::CursorBottom),
-        // First 'g' arms the chord; second 'g' fires CursorTop.
-        KeyCode::Char('g') if app.chord.toggle('g') => NormalCommand::Action(Action::CursorTop),
         KeyCode::Char('n') => NormalCommand::Action(Action::BeginAdd),
+        KeyCode::Char('N') => NormalCommand::Action(Action::BeginSubtask),
+        KeyCode::Enter => NormalCommand::Action(Action::BeginEdit),
+        KeyCode::Tab => NormalCommand::Action(Action::IndentTask),
+        KeyCode::BackTab => NormalCommand::Action(Action::OutdentTask),
         KeyCode::Char('r') => NormalCommand::Action(Action::Reschedule),
-        KeyCode::Char('a') => NormalCommand::Action(Action::ToggleArchiveView),
-        KeyCode::Char('l') => NormalCommand::Action(Action::GoList),
-        KeyCode::Char('e') => NormalCommand::Action(Action::BeginEdit),
-        KeyCode::Char('i') => NormalCommand::Action(Action::BeginEditInsert),
-        KeyCode::Char('o') => NormalCommand::Action(Action::OpenNote),
-        KeyCode::Char('O') => NormalCommand::Action(Action::CreateOrOpenNote),
         KeyCode::Char('x') => NormalCommand::Action(Action::ToggleComplete),
         // 'dd' chord. First press arms; second fires.
         KeyCode::Char('d') if app.chord.toggle('d') => NormalCommand::Action(Action::Delete),
-        // 'yy' chord copies the whole line; 'yb' (after 'y' is armed) copies
-        // the body only. Plain 'y' just arms the leader.
-        KeyCode::Char('y') if app.chord.toggle('y') => NormalCommand::Action(Action::CopyLine),
-        KeyCode::Char('b') if app.chord.consume('y') => NormalCommand::Action(Action::CopyBody),
-        KeyCode::Char('p') => {
-            // After 'f' arms, 'fp' opens the project picker. Otherwise plain
-            // 'p' cycles priority.
-            if app.chord.consume('f') {
-                NormalCommand::Action(Action::PickProject)
-            } else {
-                NormalCommand::Action(Action::CyclePriority)
-            }
-        }
-        KeyCode::Char('c') => {
-            if app.chord.consume('f') {
-                NormalCommand::Action(Action::PickContext)
-            } else {
-                NormalCommand::Action(Action::BeginPromptContext)
-            }
-        }
+        KeyCode::Delete => NormalCommand::Action(Action::Delete),
+        KeyCode::Char('p') => NormalCommand::Action(Action::CyclePriority),
+        KeyCode::Char('P') => NormalCommand::Action(Action::TogglePending),
+        KeyCode::Char('W') => NormalCommand::Action(Action::ToggleWaiting),
+        KeyCode::Char('c') => NormalCommand::Action(Action::CopyBody),
         KeyCode::Char('/') => NormalCommand::Action(Action::BeginSearch),
+        KeyCode::Char('[') => NormalCommand::Action(Action::ToggleLeftPane),
+        KeyCode::Char(']') => NormalCommand::Action(Action::ToggleRightPane),
         KeyCode::Char('?') => NormalCommand::Action(Action::OpenHelp),
         KeyCode::Char(',') => NormalCommand::Action(Action::OpenSettings),
         KeyCode::Char(':') => NormalCommand::Action(Action::OpenCommandPalette),
         KeyCode::Char('u') => NormalCommand::Action(Action::Undo),
-        KeyCode::Char('v') => NormalCommand::Action(Action::ToggleVisual),
-        KeyCode::Char(' ') => NormalCommand::Action(Action::ToggleSelected),
-        KeyCode::Char('A') => NormalCommand::Action(Action::ArchiveCompleted),
-        // First 'f' arms the leader; a second 'f' (`ff`) opens the saved-
-        // search picker. Mirrors the `fp`/`fc` pattern below.
-        KeyCode::Char('f') => {
-            if app.chord.consume('f') {
-                NormalCommand::Action(Action::PickSavedFilter)
-            } else {
-                NormalCommand::Action(Action::ArmF)
-            }
+        KeyCode::Char(' ') if app.mode == Mode::Visual => {
+            NormalCommand::Action(Action::ToggleSelected)
         }
-        KeyCode::Char('s') => {
-            // `fs` saves the active search; plain 's' opens the share QR.
-            if app.chord.consume('f') {
-                NormalCommand::Action(Action::SaveCurrentFilter)
-            } else {
-                NormalCommand::Action(Action::OpenShare)
-            }
-        }
-        KeyCode::Char('S') => NormalCommand::Action(Action::CycleSort),
-        KeyCode::Char('+') => NormalCommand::Action(Action::BeginPromptProject),
-        KeyCode::Char('[') => NormalCommand::Action(Action::ToggleLeftPane),
-        KeyCode::Char(']') => NormalCommand::Action(Action::ToggleRightPane),
-        KeyCode::Char('T') => NormalCommand::Action(Action::OpenThemePicker),
-        KeyCode::Char('D') => NormalCommand::Action(Action::CycleDensity),
-        KeyCode::Enter if app.filter().project.is_some() => {
-            NormalCommand::Action(Action::OpenProjectDashboard)
-        }
-        KeyCode::Char('L') => NormalCommand::Action(Action::ToggleLineNum),
-        KeyCode::Char('H') => NormalCommand::Action(Action::ToggleShowDone),
-        KeyCode::Char('F') => NormalCommand::Action(Action::ToggleShowFuture),
-        KeyCode::Char('C') => NormalCommand::Action(Action::SyncCalendar),
+        KeyCode::Char('s') => NormalCommand::Action(Action::OpenShare),
         KeyCode::Char('V') => NormalCommand::Action(Action::SyncTasksSite),
-        KeyCode::Char('\\') => NormalCommand::Action(Action::ToggleMouseCapture),
         KeyCode::Esc => NormalCommand::Action(Action::EscapeStack),
         _ => return None,
     })
 }
 
 fn apply_action(app: &mut App, action: Action) {
-    // Archive view is read-only with two exceptions: `x` un-archives the
-    // row at the cursor, `dd` permanently removes it from done.txt. Other
-    // mutating actions flash a hint and abort. Navigation, view-switch,
-    // theme/density/layout toggles, and overlays (help/settings) fall
-    // through to the normal handler below.
-    if app.view() == View::Archive {
-        match action {
-            Action::ToggleComplete => {
-                if let Some(idx) = app.cur_abs() {
-                    app.unarchive(idx);
-                }
-                return;
-            }
-            Action::Delete => {
-                if let Some(idx) = app.cur_abs() {
-                    app.archive_delete(idx);
-                }
-                return;
-            }
-            Action::BeginAdd
-            | Action::BeginEdit
-            | Action::BeginEditInsert
-            | Action::CyclePriority
-            | Action::ToggleVisual
-            | Action::ToggleSelected
-            | Action::BeginSearch
-            | Action::BeginPromptProject
-            | Action::BeginPromptContext
-            | Action::PickProject
-            | Action::PickContext
-            | Action::PickSavedFilter
-            | Action::SaveCurrentFilter
-            | Action::CycleSort
-            | Action::ToggleShowDone
-            | Action::ToggleShowFuture
-            | Action::Undo => {
-                app.flash("read-only in archive");
-                return;
-            }
-            _ => {}
-        }
-    }
     let len = app.visible_indices().len();
     match action {
         Action::Quit => app.should_quit = true,
@@ -1684,25 +1500,31 @@ fn apply_action(app: &mut App, action: Action) {
         Action::HalfPageUp => app.cursor = app.cursor.saturating_sub(10),
         Action::BeginAdd => {
             app.mode = Mode::Insert;
-            app.draft_clear();
-            app.selection.exit_edit();
+            app.begin_root_draft();
+            app.finish_task_edit();
+        }
+        Action::BeginSubtask => {
+            if let Some(parent_abs) = app.cur_abs() {
+                app.mode = Mode::Insert;
+                app.begin_subtask_draft(parent_abs);
+                app.finish_task_edit();
+            }
         }
         Action::BeginEdit => {
             if let Some(abs) = app.cur_abs()
-                && let Some(raw) = app.task_raw(abs)
+                && app.begin_task_edit(abs)
             {
-                app.selection.enter_edit(abs);
-                app.draft_set(raw);
                 app.mode = Mode::Insert;
             }
         }
-        Action::BeginEditInsert => {
-            if let Some(abs) = app.cur_abs()
-                && let Some(raw) = app.task_raw(abs)
-            {
-                app.selection.enter_edit(abs);
-                app.draft_set_insert(raw);
-                app.mode = Mode::Insert;
+        Action::IndentTask => {
+            if let Some(abs) = app.cur_abs() {
+                app.indent_task(abs);
+            }
+        }
+        Action::OutdentTask => {
+            if let Some(abs) = app.cur_abs() {
+                app.outdent_task(abs);
             }
         }
         Action::ToggleComplete => {
@@ -1722,6 +1544,16 @@ fn apply_action(app: &mut App, action: Action) {
         Action::CyclePriority => {
             if let Some(abs) = app.cur_abs() {
                 app.cycle_priority(abs);
+            }
+        }
+        Action::TogglePending => {
+            if let Some(abs) = app.cur_abs() {
+                app.toggle_pending(abs);
+            }
+        }
+        Action::ToggleWaiting => {
+            if let Some(abs) = app.cur_abs() {
+                app.toggle_waiting(abs);
             }
         }
         Action::BeginSearch => {
@@ -1755,26 +1587,6 @@ fn apply_action(app: &mut App, action: Action) {
                 app.selection.toggle(abs);
             }
         }
-        Action::GoList => app.set_view(View::List),
-        Action::ToggleArchiveView => {
-            let next = if app.view() == View::Archive {
-                View::List
-            } else {
-                View::Archive
-            };
-            app.set_view(next);
-        }
-        Action::ArchiveCompleted => {
-            if app.view() == View::Archive {
-                app.flash("already in archive");
-            } else if app.has_completed_tasks() {
-                app.archive_completed();
-            } else {
-                app.flash("no completed tasks to archive");
-            }
-        }
-        Action::ArmF => app.chord.arm('f'),
-        Action::PickProject => app.enter_pick_project(),
         Action::PickContext => app.enter_pick_context(),
         Action::PickSavedFilter => app.enter_pick_saved(),
         Action::SaveCurrentFilter => {
@@ -1787,13 +1599,6 @@ fn apply_action(app: &mut App, action: Action) {
         }
         Action::CycleSort => app.cycle_sort(),
         Action::CycleWeekStart => app.cycle_week_start(),
-        Action::AiOrganizeProjects => app.organize_projects_with_ai(),
-        Action::AiRefreshPortfolio => app.refresh_project_portfolio_with_ai(),
-        Action::OpenProjectDashboard => app.open_project_dashboard(),
-        Action::BeginPromptProject => {
-            app.mode = Mode::PromptProject;
-            app.draft_clear();
-        }
         Action::BeginPromptContext => {
             app.mode = Mode::PromptContext;
             app.draft_clear();
@@ -1829,11 +1634,8 @@ fn apply_action(app: &mut App, action: Action) {
         }
         Action::CopyLine => copy_current_task(app, false),
         Action::CopyBody => copy_current_task(app, true),
-        Action::OpenNote => app.open_note_for_current(),
-        Action::CreateOrOpenNote => app.create_or_open_note_for_current(),
         Action::SyncCalendar => app.sync_gcal_now(),
         Action::SyncTasksSite => app.sync_site_now(),
-        Action::ToggleMouseCapture => toggle_mouse_capture(app),
         Action::OpenShare => match app.ensure_share_started() {
             Ok(_) => {
                 app.mode = Mode::Share;
@@ -1848,11 +1650,12 @@ fn apply_action(app: &mut App, action: Action) {
             }
         }
         Action::EscapeStack => {
-            let has_pc = app.filter().project.is_some() || app.filter().context.is_some();
+            let has_context =
+                app.filter().context.is_some() || app.filter().context_group.is_some();
             let has_search = !app.filter().search.is_empty();
-            if has_pc {
-                app.set_project_filter(None);
+            if has_context {
                 app.set_context_filter(None);
+                app.set_context_group_filter(None);
             } else if has_search {
                 app.draft_clear();
                 app.clear_search();
@@ -1860,8 +1663,6 @@ fn apply_action(app: &mut App, action: Action) {
                 app.selection.clear();
             } else if app.mode == Mode::Visual {
                 app.mode = Mode::Normal;
-            } else if app.view() != View::List {
-                app.set_view(View::List);
             }
         }
         // Opens to insert mode just like i/e but with the calendar open and the cursor on the calendar
@@ -1870,10 +1671,8 @@ fn apply_action(app: &mut App, action: Action) {
         // Enter/escape takes the user back to insert mode on the task
         Action::Reschedule => {
             if let Some(abs) = app.cur_abs()
-                && let Some(raw) = app.task_raw(abs)
+                && app.begin_task_edit(abs)
             {
-                app.selection.enter_edit(abs);
-                app.draft_set_insert(raw);
                 app.mode = Mode::Insert;
                 app.open_calendar(CalendarTarget::Due);
             }
@@ -1881,42 +1680,10 @@ fn apply_action(app: &mut App, action: Action) {
     }
 }
 
-fn toggle_mouse_capture(app: &mut App) {
-    let enabled = !app.mouse_capture_enabled();
-    match apply_terminal_mouse_capture(enabled) {
-        Ok(()) => {
-            app.set_mouse_capture_enabled(enabled);
-            app.flash(if enabled {
-                "mouse capture on"
-            } else {
-                "mouse capture off; drag select enabled"
-            });
-        }
-        Err(e) => app.flash(format!("mouse capture failed: {e}")),
-    }
-}
-
 fn handle_normal(app: &mut App, key: KeyEvent, keybinds: &KeyBindings) {
     if let Some(command) = resolve_normal_key(app, key, keybinds) {
-        match command {
-            NormalCommand::Action(action) => apply_action(app, action),
-            NormalCommand::SetPriority(priority) => {
-                if app.view() == View::Archive {
-                    app.flash("read-only in archive");
-                } else if let Some(abs) = app.cur_abs() {
-                    let same_special_priority = matches!(priority, 'P' | 'W')
-                        && app
-                            .tasks()
-                            .get(abs)
-                            .is_some_and(|task| task.priority == Some(priority));
-                    if same_special_priority {
-                        app.clear_priority(abs);
-                    } else {
-                        app.set_priority(abs, priority);
-                    }
-                }
-            }
-        }
+        let NormalCommand::Action(action) = command;
+        apply_action(app, action);
     }
     app.clamp_cursor();
 }
@@ -1925,14 +1692,22 @@ fn copy_current_task(app: &mut App, body_only: bool) {
     let Some(raw) = app.cur_task().map(|t| t.raw.clone()) else {
         return;
     };
-    let payload = if body_only {
-        todo::body_only(&raw)
-    } else {
-        raw
-    };
+    let payload = task_clipboard_payload(&raw, body_only);
     match clipboard::copy(&payload) {
-        Ok(()) => app.flash(if body_only { "copied (body)" } else { "copied" }),
+        Ok(()) => app.flash(if body_only {
+            "copied task text"
+        } else {
+            "copied"
+        }),
         Err(e) => app.flash(format!("copy failed: {e}")),
+    }
+}
+
+fn task_clipboard_payload(raw: &str, body_only: bool) -> String {
+    if body_only {
+        todo::body_only(raw)
+    } else {
+        todo::without_internal_metadata(raw)
     }
 }
 
@@ -1943,7 +1718,6 @@ mod tests {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
     use tuxedo::app::{Density, Sort};
     use tuxedo::config::Config;
-    use tuxedo::project_plan::{ProjectCatalog, ProjectPlan, ProposalState};
 
     fn key(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
@@ -1966,24 +1740,35 @@ mod tests {
     }
 
     #[test]
-    fn note_keys_resolve_to_note_actions() {
+    fn secondary_features_are_not_default_keybindings() {
         let mut app = build_app();
-        assert_eq!(resolve(&mut app, key('o')), Some(cmd(Action::OpenNote)));
+        assert_eq!(resolve(&mut app, key('o')), None);
+        assert_eq!(resolve(&mut app, key('O')), None);
+        assert_eq!(resolve(&mut app, key('S')), None);
+        assert_eq!(resolve(&mut app, key('C')), None);
+        assert_eq!(resolve(&mut app, key('\\')), None);
+    }
+
+    #[test]
+    fn capital_v_syncs_the_static_tasks_website() {
+        let mut app = build_app();
         assert_eq!(
-            resolve(&mut app, key('O')),
-            Some(cmd(Action::CreateOrOpenNote))
+            resolve(&mut app, key('V')),
+            Some(cmd(Action::SyncTasksSite))
         );
     }
 
     #[test]
-    fn editor_command_parser_supports_args_without_shell_expansion() {
+    fn brackets_toggle_the_filter_and_detail_sidebars() {
+        let mut app = build_app();
         assert_eq!(
-            parse_editor_command(r#"code --wait "profile name" 'literal $HOME'"#)
-                .expect("valid editor command"),
-            vec!["code", "--wait", "profile name", "literal $HOME"]
+            resolve(&mut app, key('[')),
+            Some(cmd(Action::ToggleLeftPane))
         );
-        assert!(parse_editor_command("code 'unterminated").is_err());
-        assert!(parse_editor_command("   ").is_err());
+        assert_eq!(
+            resolve(&mut app, key(']')),
+            Some(cmd(Action::ToggleRightPane))
+        );
     }
 
     fn welcome_app(name: &str) -> (App, std::path::PathBuf) {
@@ -2073,26 +1858,36 @@ mod tests {
     }
 
     #[test]
-    fn tui_startup_defaults_to_paul_context_filter() {
-        let mut app = build_app_with_body("mine @Paul\nother @Tanishq\nuncategorized\n");
+    fn tui_startup_defaults_to_paul_personal_combo() {
+        let mut app = build_app_with_body(
+            "mine @Paul\n\
+             private @Personal\n\
+             other @Tanishq\n\
+             uncategorized\n",
+        );
 
         apply_tui_startup_defaults(&mut app);
 
-        assert_eq!(app.filter().context.as_deref(), Some("Paul"));
-        assert_eq!(app.visible_indices().len(), 1);
-        let abs = app.visible_indices()[0];
-        assert!(app.tasks()[abs].raw.contains("@Paul"));
+        assert_eq!(app.filter().context, None);
+        assert_eq!(app.filter().context_group, Some(ContextGroup::PaulPersonal));
+        let visible = app
+            .visible_indices()
+            .iter()
+            .map(|&abs| app.tasks()[abs].raw.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(visible, vec!["mine @Paul", "private @Personal"]);
     }
 
     #[test]
-    fn escape_clears_startup_context_filter() {
-        let mut app = build_app_with_body("mine @Paul\nother @Tanishq\n");
+    fn escape_clears_startup_combo_filter() {
+        let mut app = build_app_with_body("mine @Paul\nprivate @Personal\nother @Tanishq\n");
         apply_tui_startup_defaults(&mut app);
 
         apply_action(&mut app, Action::EscapeStack);
 
         assert_eq!(app.filter().context, None);
-        assert_eq!(app.visible_indices().len(), 2);
+        assert_eq!(app.filter().context_group, None);
+        assert_eq!(app.visible_indices().len(), 3);
     }
 
     fn screen() -> Rect {
@@ -2127,41 +1922,38 @@ mod tests {
         assert_eq!(resolve(&mut app, key('q')), Some(cmd(Action::Quit)));
         assert_eq!(resolve(&mut app, key('j')), Some(cmd(Action::CursorDown)),);
         assert_eq!(resolve(&mut app, key('?')), Some(cmd(Action::OpenHelp)));
-        assert_eq!(
-            resolve(&mut app, ctrl('d')),
-            Some(cmd(Action::HalfPageDown)),
-        );
+        assert_eq!(resolve(&mut app, ctrl('d')), None);
         assert_eq!(resolve(&mut app, key('n')), Some(cmd(Action::BeginAdd)),);
+        assert_eq!(resolve(&mut app, key('N')), Some(cmd(Action::BeginSubtask)));
+        assert_eq!(resolve(&mut app, key('c')), Some(cmd(Action::CopyBody)));
         assert_eq!(
-            resolve(&mut app, key('a')),
-            Some(cmd(Action::ToggleArchiveView)),
+            resolve(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(cmd(Action::BeginEdit))
         );
         assert_eq!(
-            resolve(&mut app, key('A')),
-            Some(cmd(Action::ArchiveCompleted)),
-        );
-        assert_eq!(resolve(&mut app, key('S')), Some(cmd(Action::CycleSort)),);
-        assert_eq!(resolve(&mut app, key('C')), Some(cmd(Action::SyncCalendar)),);
-        assert_eq!(
-            resolve(&mut app, key('V')),
-            Some(cmd(Action::SyncTasksSite)),
+            resolve(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            Some(cmd(Action::IndentTask))
         );
         assert_eq!(
-            resolve(&mut app, key('\\')),
-            Some(cmd(Action::ToggleMouseCapture)),
+            resolve(
+                &mut app,
+                KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)
+            ),
+            Some(cmd(Action::OutdentTask))
         );
     }
 
     #[test]
-    fn mouse_capture_env_accepts_only_explicit_on_values() {
-        assert!(matches_bool_on("1"));
-        assert!(matches_bool_on("true"));
-        assert!(matches_bool_on("YES"));
-        assert!(matches_bool_on(" on "));
-        assert!(!matches_bool_on(""));
-        assert!(!matches_bool_on("0"));
-        assert!(!matches_bool_on("false"));
-        assert!(!matches_bool_on("anything"));
+    fn copy_shortcut_payload_is_only_the_human_task_description() {
+        let raw = r#"(A) 2026-07-19 Inquire with Cleveland Clinic @Paul @phone due:2026-07-20 rec:+1w l:15m uid:abc notes:"private detail" modified:2026-07-20T21:30:00.000Z"#;
+        assert_eq!(
+            task_clipboard_payload(raw, true),
+            "Inquire with Cleveland Clinic"
+        );
+        assert_eq!(
+            task_clipboard_payload(raw, false),
+            "(A) 2026-07-19 Inquire with Cleveland Clinic @Paul @phone due:2026-07-20 rec:+1w l:15m uid:abc"
+        );
     }
 
     #[test]
@@ -2172,10 +1964,7 @@ mod tests {
             resolve_normal_key(&mut app, key('q'), &keybinds),
             Some(cmd(Action::OpenHelp))
         );
-        assert_eq!(
-            resolve_normal_key(&mut app, ctrl('d'), &keybinds),
-            Some(cmd(Action::HalfPageDown)),
-        );
+        assert_eq!(resolve_normal_key(&mut app, ctrl('d'), &keybinds), None);
         assert_eq!(
             resolve_normal_key(&mut app, key('n'), &keybinds),
             Some(cmd(Action::BeginAdd)),
@@ -2184,69 +1973,6 @@ mod tests {
             resolve_normal_key(&mut app, key('r'), &keybinds),
             Some(cmd(Action::Reschedule)),
         );
-        assert_eq!(
-            resolve_normal_key(&mut app, key('a'), &keybinds),
-            Some(cmd(Action::ToggleArchiveView)),
-        );
-        assert_eq!(
-            resolve_normal_key(&mut app, key('A'), &keybinds),
-            Some(cmd(Action::ArchiveCompleted)),
-        );
-        assert_eq!(
-            resolve_normal_key(&mut app, key('S'), &keybinds),
-            Some(cmd(Action::CycleSort)),
-        );
-    }
-
-    #[test]
-    fn capital_a_archives_only_when_completed_tasks_exist() {
-        // No completed tasks → flash, no archive write.
-        let mut app = build_app_with_archive("a\nb\nc\n", None);
-        apply_action(&mut app, Action::ArchiveCompleted);
-        assert_eq!(app.flash_active(), Some("no completed tasks to archive"));
-        assert_eq!(app.tasks().len(), 3);
-
-        // One completed task → archive_completed runs.
-        let mut app = build_app_with_archive("x 2026-05-08 done one\nb\n", None);
-        apply_action(&mut app, Action::ArchiveCompleted);
-        assert_eq!(app.tasks().len(), 1, "completed task must be archived");
-    }
-
-    #[test]
-    fn lowercase_l_returns_to_list_from_any_view() {
-        let mut app = build_app_with_archive("a\n", Some("x 2026-05-02 2026-04-02 done\n"));
-        app.set_view(View::Archive);
-        apply_action(&mut app, Action::GoList);
-        assert_eq!(app.view(), View::List);
-    }
-
-    #[test]
-    fn lowercase_a_toggles_archive_view() {
-        let mut app = build_app_with_archive("a\n", Some("x 2026-05-02 2026-04-02 done\n"));
-        assert_eq!(app.view(), View::List);
-        apply_action(&mut app, Action::ToggleArchiveView);
-        assert_eq!(app.view(), View::Archive);
-        apply_action(&mut app, Action::ToggleArchiveView);
-        assert_eq!(app.view(), View::List);
-    }
-
-    #[test]
-    fn gg_chord_only_fires_on_second_press() {
-        let mut app = build_app();
-        // First 'g' arms the chord but produces no action.
-        assert_eq!(resolve(&mut app, key('g')), None);
-        // Second 'g' fires.
-        assert_eq!(resolve(&mut app, key('g')), Some(cmd(Action::CursorTop)));
-    }
-
-    #[test]
-    fn fp_chord_routes_to_pick_project() {
-        let mut app = build_app();
-        // 'f' arms the leader.
-        assert_eq!(resolve(&mut app, key('f')), Some(cmd(Action::ArmF)));
-        apply_action(&mut app, Action::ArmF);
-        // 'p' after armed 'f' picks project, not cycles priority.
-        assert_eq!(resolve(&mut app, key('p')), Some(cmd(Action::PickProject)));
     }
 
     #[test]
@@ -2259,106 +1985,63 @@ mod tests {
     }
 
     #[test]
-    fn number_key_resolves_to_numeric_priority() {
-        let mut app = build_app();
-        assert_eq!(
-            resolve(&mut app, key('1')),
-            Some(NormalCommand::SetPriority('1'))
-        );
-        assert_eq!(
-            resolve(&mut app, key('9')),
-            Some(NormalCommand::SetPriority('9'))
-        );
-        assert_eq!(
-            resolve(&mut app, key('P')),
-            Some(NormalCommand::SetPriority('P'))
-        );
-        assert_eq!(
-            resolve(&mut app, key('W')),
-            Some(NormalCommand::SetPriority('W'))
-        );
-    }
-
-    #[test]
-    fn number_key_sets_priority_on_highlighted_task() {
-        let mut app = build_app_with_body("alpha\nbeta\ngamma\n");
+    fn capital_p_toggles_pending_and_groups_it_above_waiting() {
+        let mut app = build_app_with_body("ordinary\nmark pending\n(W) waiting\n");
         app.prefs.sort = Sort::Due;
         app.recompute_visible();
         app.cursor = 1;
 
-        handle_normal(&mut app, key('2'), &KeyBindings::default());
+        assert_eq!(
+            resolve(&mut app, key('P')),
+            Some(cmd(Action::TogglePending))
+        );
+        handle_normal(&mut app, key('P'), &KeyBindings::default());
 
-        assert_eq!(app.prefs.sort, Sort::Due);
-        assert_eq!(app.tasks()[1].priority, Some('2'));
-        assert_eq!(app.tasks()[1].raw, "(2) beta");
-        assert_eq!(app.visible_indices(), &[1, 0, 2]);
-        assert_eq!(app.cursor, 0);
-    }
-
-    #[test]
-    fn w_key_sets_waiting_priority_at_bottom_of_due_sort() {
-        let mut app = build_app_with_body("alpha due:2026-05-06\nbeta due:2026-05-06\ngamma\n");
-        app.prefs.sort = Sort::Due;
-        app.recompute_visible();
-        app.cursor = 0;
-
-        handle_normal(&mut app, key('W'), &KeyBindings::default());
-
-        assert_eq!(app.prefs.sort, Sort::Due);
-        assert_eq!(app.tasks()[0].priority, Some('W'));
-        assert_eq!(app.tasks()[0].raw, "(W) alpha due:2026-05-06");
-        assert_eq!(app.visible_indices(), &[1, 2, 0]);
-        assert_eq!(app.cursor, 2);
-    }
-
-    #[test]
-    fn w_key_clears_existing_waiting_priority() {
-        let mut app = build_app_with_body("(W) alpha due:2026-05-06\nbeta due:2026-05-06\ngamma\n");
-        app.prefs.sort = Sort::Due;
-        app.recompute_visible();
-        app.cursor = 2;
-
-        handle_normal(&mut app, key('W'), &KeyBindings::default());
-
-        assert_eq!(app.tasks()[0].priority, None);
-        assert_eq!(app.tasks()[0].raw, "alpha due:2026-05-06");
+        assert_eq!(app.tasks()[1].priority, Some('P'));
         assert_eq!(app.visible_indices(), &[0, 1, 2]);
-        assert_eq!(app.cursor, 0);
+        assert_eq!(
+            app.visible_groups(),
+            &[
+                tuxedo::app::GroupKey::ListDue(tuxedo::app::ListDueBucket::NoDue),
+                tuxedo::app::GroupKey::ListDue(tuxedo::app::ListDueBucket::Pending),
+                tuxedo::app::GroupKey::ListDue(tuxedo::app::ListDueBucket::Waiting),
+            ]
+        );
+        assert_eq!(app.cursor, 1, "cursor should follow the moved task");
     }
 
     #[test]
-    fn capital_p_sets_pending_priority_above_waiting_in_due_sort() {
-        let mut app = build_app_with_body(
-            "alpha due:2026-05-06\nbeta due:2026-05-06\n(W) waiting due:2026-05-06\ngamma\n",
-        );
+    fn capital_w_toggles_waiting_and_keeps_the_task_selected() {
+        let mut app = build_app_with_body("ordinary\nmark waiting\n");
         app.prefs.sort = Sort::Due;
         app.recompute_visible();
-        app.cursor = 0;
+        app.cursor = 1;
 
-        handle_normal(&mut app, key('P'), &KeyBindings::default());
-
-        assert_eq!(app.prefs.sort, Sort::Due);
-        assert_eq!(app.tasks()[0].priority, Some('P'));
-        assert_eq!(app.tasks()[0].raw, "(P) alpha due:2026-05-06");
-        assert_eq!(app.visible_indices(), &[1, 3, 0, 2]);
-        assert_eq!(app.cursor, 2);
-    }
-
-    #[test]
-    fn capital_p_clears_existing_pending_priority() {
-        let mut app = build_app_with_body(
-            "(P) alpha due:2026-05-06\nbeta due:2026-05-06\n(W) waiting due:2026-05-06\ngamma\n",
+        assert_eq!(
+            resolve(&mut app, key('W')),
+            Some(cmd(Action::ToggleWaiting))
         );
-        app.prefs.sort = Sort::Due;
-        app.recompute_visible();
-        app.cursor = 2;
+        handle_normal(&mut app, key('W'), &KeyBindings::default());
 
-        handle_normal(&mut app, key('P'), &KeyBindings::default());
+        assert_eq!(app.tasks()[1].priority, Some('W'));
+        assert_eq!(app.tasks()[1].editable_raw(), "(W) mark waiting");
+        assert_eq!(
+            app.visible_groups(),
+            &[
+                tuxedo::app::GroupKey::ListDue(tuxedo::app::ListDueBucket::NoDue),
+                tuxedo::app::GroupKey::ListDue(tuxedo::app::ListDueBucket::Waiting),
+            ]
+        );
+        assert_eq!(
+            app.cur_abs(),
+            Some(1),
+            "cursor should follow the moved task"
+        );
 
-        assert_eq!(app.tasks()[0].priority, None);
-        assert_eq!(app.tasks()[0].raw, "alpha due:2026-05-06");
-        assert_eq!(app.visible_indices(), &[0, 1, 3, 2]);
-        assert_eq!(app.cursor, 0);
+        handle_normal(&mut app, key('W'), &KeyBindings::default());
+        assert_eq!(app.tasks()[1].priority, None);
+        assert_eq!(app.tasks()[1].editable_raw(), "mark waiting");
+        assert_eq!(app.cur_abs(), Some(1));
     }
 
     #[test]
@@ -2368,7 +2051,7 @@ mod tests {
         handle_normal(&mut app, key('p'), &KeyBindings::default());
 
         assert_eq!(app.tasks()[0].priority, Some('A'));
-        assert_eq!(app.tasks()[0].raw, "(A) alpha");
+        assert_eq!(app.tasks()[0].editable_raw(), "(A) alpha");
     }
 
     #[test]
@@ -2387,24 +2070,6 @@ mod tests {
         let mut app = build_app();
         let k = KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE);
         assert_eq!(resolve(&mut app, k), None);
-    }
-
-    #[test]
-    fn yy_chord_only_fires_on_second_press() {
-        let mut app = build_app();
-        // First 'y' arms the chord but produces no action.
-        assert_eq!(resolve(&mut app, key('y')), None);
-        // Second 'y' fires the line copy.
-        assert_eq!(resolve(&mut app, key('y')), Some(cmd(Action::CopyLine)));
-    }
-
-    #[test]
-    fn yb_chord_routes_to_copy_body() {
-        let mut app = build_app();
-        // 'y' arms the leader without firing.
-        assert_eq!(resolve(&mut app, key('y')), None);
-        // 'b' after armed 'y' copies the body.
-        assert_eq!(resolve(&mut app, key('b')), Some(cmd(Action::CopyBody)));
     }
 
     #[test]
@@ -2429,59 +2094,6 @@ mod tests {
     }
 
     #[test]
-    fn mouse_click_project_sidebar_filters_and_opens_dashboard() {
-        let mut app = build_app_with_body("alpha +work\nbeta +home\ngamma +work\n");
-        app.prefs.density = Density::Compact;
-        app.prefs.layout.right = false;
-
-        assert!(handle_click(&mut app, 1, 3, screen()));
-        assert_eq!(app.filter().project.as_deref(), Some("work"));
-        assert_eq!(app.visible_indices().len(), 2);
-        assert_eq!(app.mode, Mode::ProjectDashboard);
-
-        app.close_project_dashboard();
-        apply_action(&mut app, Action::EscapeStack);
-        assert_eq!(app.filter().project, None);
-        assert_eq!(app.visible_indices().len(), 3);
-    }
-
-    #[test]
-    fn mouse_click_catalog_only_suggestion_opens_empty_project_dashboard() {
-        let mut app = build_app_with_body("alpha +work\n");
-        let mut suggested = ProjectPlan::stub("Future");
-        suggested.goal = "A grounded future outcome".into();
-        suggested.proposal_state = ProposalState::Suggested;
-        ProjectCatalog {
-            projects: vec![ProjectPlan::stub("work"), suggested],
-            ..ProjectCatalog::default()
-        }
-        .save(&app.file_path)
-        .expect("save suggested project fixture");
-        app.prefs.layout.right = false;
-
-        // PROJECTS header is row 2, accepted +work is row 3, and the
-        // catalog-only ◇+Future suggestion is row 4.
-        assert!(handle_click(&mut app, 1, 4, screen()));
-        assert_eq!(app.filter().project.as_deref(), Some("Future"));
-        assert!(app.visible_indices().is_empty());
-        assert_eq!(app.mode, Mode::ProjectDashboard);
-        assert!(
-            app.project_display_for_dashboard()
-                .expect("suggested project dashboard")
-                .suggested
-        );
-
-        handle_project_dashboard(&mut app, key('A'));
-        assert_eq!(
-            ProjectCatalog::load(&app.file_path)
-                .expect("reload accepted project suggestion")
-                .projects[1]
-                .proposal_state,
-            ProposalState::Accepted
-        );
-    }
-
-    #[test]
     fn mouse_click_list_row_moves_cursor() {
         let mut app = build_app();
         app.prefs.density = Density::Compact;
@@ -2500,23 +2112,446 @@ mod tests {
     }
 
     #[test]
-    fn mouse_click_archive_row_moves_cursor() {
-        let mut app = build_app_with_archive(
-            "a\n",
-            Some("x 2026-05-01 2026-04-01 first\nx 2026-05-02 2026-04-02 second\n"),
+    fn mouse_click_work_combo_applies_its_exclusion_filter() {
+        let mut app = build_app_with_body(
+            "work @Paul\n\
+             personal @Personal\n\
+             journal @JournalClub\n\
+             reading @Reading\n\
+             untagged\n",
         );
-        app.prefs.density = Density::Compact;
-        app.set_view(View::Archive);
+        let left = ui::frame_areas(screen(), &app)
+            .left
+            .expect("default layout has filter sidebar");
 
-        let areas = ui::frame_areas(screen(), &app);
-        let body = ui::archive::body_area(areas.center);
         assert!(handle_click(
             &mut app,
-            body.x.saturating_add(2),
-            body.y.saturating_add(3),
+            left.x.saturating_add(2),
+            left.y.saturating_add(3),
             screen()
         ));
+
+        assert_eq!(app.filter().context_group, Some(ContextGroup::Work));
+        let visible = app
+            .visible_indices()
+            .iter()
+            .map(|&abs| app.tasks()[abs].raw.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(visible, vec!["work @Paul", "untagged"]);
+    }
+
+    #[test]
+    fn tab_then_click_moves_the_subtree_under_the_clicked_task() {
+        let mut app = build_app();
+        app.prefs.density = Density::Compact;
+        app.prefs.sort = Sort::File;
+        app.recompute_visible();
+        app.cursor = 2;
+        apply_action(&mut app, Action::IndentTask);
+        assert_eq!(app.pending_nest_source(), Some(2));
+
+        let body = ui::list::body_area(ui::frame_areas(screen(), &app).center);
+        let click_parent = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: body.x.saturating_add(2),
+            row: body.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let mut tracker = ClickTracker::default();
+        assert!(handle_mouse(
+            &mut app,
+            click_parent,
+            screen(),
+            &mut tracker,
+            Instant::now()
+        ));
+
+        let shape = app
+            .tasks()
+            .iter()
+            .map(|task| (task.editable_raw(), task.depth))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shape,
+            vec![
+                ("a".to_string(), 0),
+                ("c".to_string(), 1),
+                ("b".to_string(), 0)
+            ]
+        );
+        assert_eq!(app.pending_nest_source(), None);
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn clicking_a_search_result_then_tab_can_choose_another_result_as_parent() {
+        let mut app = build_app_with_body(
+            "Mayo Clinic partnership follow-up @Paul\n\
+             inquire w cleveland clinic post-mayo clinic @Tanishq\n\
+             unrelated task @Paul\n",
+        );
+        app.prefs.density = Density::Compact;
+        app.prefs.sort = Sort::File;
+        apply_action(&mut app, Action::BeginSearch);
+        for character in "mayo".chars() {
+            handle_key(&mut app, key(character), &KeyBindings::default());
+        }
+        assert_eq!(app.mode, Mode::Search);
+        assert_eq!(app.visible_indices(), &[0, 1]);
+
+        let body = ui::list::body_area(ui::frame_areas(screen(), &app).center);
+        let mut tracker = ClickTracker::default();
+        let click_source = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: body.x.saturating_add(2),
+            row: body.y.saturating_add(1),
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(handle_mouse(
+            &mut app,
+            click_source,
+            screen(),
+            &mut tracker,
+            Instant::now()
+        ));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.filter().search, "mayo");
+        assert_eq!(app.cur_abs(), Some(1));
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &KeyBindings::default(),
+        );
+        assert_eq!(app.pending_nest_source(), Some(1));
+
+        let click_parent = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: body.x.saturating_add(2),
+            row: body.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(handle_mouse(
+            &mut app,
+            click_parent,
+            screen(),
+            &mut tracker,
+            Instant::now()
+        ));
+
+        let shape = app
+            .tasks()
+            .iter()
+            .map(|task| (task.editable_raw(), task.depth))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shape,
+            vec![
+                ("Mayo Clinic partnership follow-up @Paul".to_string(), 0),
+                (
+                    "inquire w cleveland clinic post-mayo clinic @Tanishq".to_string(),
+                    1
+                ),
+                ("unrelated task @Paul".to_string(), 0),
+            ]
+        );
+        assert_eq!(app.filter().search, "mayo");
+        assert_eq!(app.visible_indices(), &[0, 1]);
+        assert_eq!(app.pending_nest_source(), None);
+    }
+
+    #[test]
+    fn parent_choice_supports_keyboard_confirmation_and_escape() {
+        let mut app = build_app();
+        app.prefs.sort = Sort::File;
+        app.recompute_visible();
+        app.cursor = 2;
+        apply_action(&mut app, Action::IndentTask);
+
+        handle_key(&mut app, key('k'), &KeyBindings::default());
+        handle_key(&mut app, key('k'), &KeyBindings::default());
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &KeyBindings::default(),
+        );
+        assert_eq!(app.tasks()[1].editable_raw(), "c");
+        assert_eq!(app.tasks()[1].depth, 1);
+
+        apply_action(&mut app, Action::IndentTask);
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &KeyBindings::default(),
+        );
+        assert_eq!(app.pending_nest_source(), None);
+        assert_eq!(app.flash_active(), Some("move canceled"));
+    }
+
+    #[test]
+    fn multi_select_uses_click_or_contextual_space_without_entering_editor() {
+        let mut app = build_app();
+        app.prefs.density = Density::Compact;
+        app.prefs.sort = Sort::File;
+        app.mode = Mode::Visual;
+        app.recompute_visible();
+        let areas = ui::frame_areas(screen(), &app);
+        let body = ui::list::body_area(areas.center);
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: body.x.saturating_add(2),
+            row: body.y.saturating_add(1),
+            modifiers: KeyModifiers::NONE,
+        };
+        let start = Instant::now();
+        let mut tracker = ClickTracker::default();
+
+        assert!(handle_mouse(&mut app, click, screen(), &mut tracker, start));
+        let selected = app.cur_abs().expect("clicked task should remain visible");
+        assert!(app.selection.is_selected(selected));
+        assert_eq!(app.mode, Mode::Visual);
+        assert!(handle_mouse(
+            &mut app,
+            click,
+            screen(),
+            &mut tracker,
+            start + Duration::from_millis(100)
+        ));
+        assert_eq!(app.mode, Mode::Visual);
+
+        assert_eq!(
+            resolve(&mut app, key(' ')),
+            Some(cmd(Action::ToggleSelected))
+        );
+    }
+
+    #[test]
+    fn double_click_opens_direct_editor_and_click_moves_caret() {
+        let mut app = build_app();
+        app.prefs.density = Density::Compact;
+        app.prefs.sort = Sort::File;
+        app.recompute_visible();
+        let areas = ui::frame_areas(screen(), &app);
+        let body = ui::list::body_area(areas.center);
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: body.x.saturating_add(2),
+            row: body.y.saturating_add(1),
+            modifiers: KeyModifiers::NONE,
+        };
+        let start = Instant::now();
+        let mut tracker = ClickTracker::default();
+
+        assert!(handle_mouse(&mut app, click, screen(), &mut tracker, start));
         assert_eq!(app.cursor, 1);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(handle_mouse(
+            &mut app,
+            click,
+            screen(),
+            &mut tracker,
+            start + Duration::from_millis(100)
+        ));
+        assert_eq!(app.mode, Mode::Insert);
+        assert_eq!(app.draft.text(), "b");
+
+        app.draft_set("move caret here".into());
+        let areas = ui::frame_areas(screen(), &app);
+        let dlg = ui::insert_dialog_rect(screen(), areas.center, &app);
+        // Dialog inner edge + four-character prompt + column 2.
+        assert!(handle_click(
+            &mut app,
+            dlg.x.saturating_add(7),
+            dlg.y.saturating_add(2),
+            screen()
+        ));
+        assert_eq!(app.draft.cursor(), 2);
+    }
+
+    #[test]
+    fn double_clicking_due_token_opens_calendar_on_existing_date() {
+        let mut app = build_app_with_body("Review launch due:2026-08-17 @Paul\n");
+        apply_action(&mut app, Action::BeginEdit);
+        let original = app.draft.text().to_string();
+        let screen = screen();
+        let areas = ui::frame_areas(screen, &app);
+        let dlg = ui::insert_dialog_rect(screen, areas.center, &app);
+        let click = (dlg.y..dlg.y.saturating_add(dlg.height))
+            .flat_map(|y| (dlg.x..dlg.x.saturating_add(dlg.width)).map(move |x| (x, y)))
+            .find(|&(x, y)| ui::dialog::hit_edit_due_token(dlg, &app, x, y).is_some())
+            .expect("due token should have a hit target");
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: click.0,
+            row: click.1,
+            modifiers: KeyModifiers::NONE,
+        };
+        let start = Instant::now();
+        let mut tracker = ClickTracker::default();
+
+        assert!(handle_mouse(&mut app, mouse, screen, &mut tracker, start));
+        assert!(
+            app.calendar_state().is_none(),
+            "single click moves the caret"
+        );
+        assert_eq!(app.draft.text(), original);
+
+        assert!(handle_mouse(
+            &mut app,
+            mouse,
+            screen,
+            &mut tracker,
+            start + Duration::from_millis(100)
+        ));
+        let calendar = app.calendar_state().expect("calendar should open");
+        assert_eq!(calendar.target, CalendarTarget::Due);
+        assert_eq!(
+            calendar.focused,
+            NaiveDate::from_ymd_opt(2026, 8, 17).expect("test date must be valid")
+        );
+        assert_eq!(calendar.anchor, None);
+        assert_eq!(app.draft.text(), original);
+    }
+
+    #[test]
+    fn direct_editor_hides_creation_and_modified_metadata_and_restores_on_save() {
+        let mut app = build_app_with_body(
+            "(A) 2026-05-01 Draft report @Paul modified:2000-01-01T00:00:00.000Z\n",
+        );
+
+        apply_action(&mut app, Action::BeginEdit);
+
+        assert_eq!(app.mode, Mode::Insert);
+        assert_eq!(app.draft.text(), "(A) Draft report @Paul");
+        assert!(!app.draft.text().contains("2026-05-01"));
+        assert!(!app.draft.text().contains("modified:"));
+
+        app.draft_set("(B) Revised report @Paul".to_string());
+        app.save_edit();
+        let task = &app.tasks()[0];
+        assert_eq!(task.created_date.as_deref(), Some("2026-05-01"));
+        assert_eq!(task.priority, Some('B'));
+        assert_eq!(task.editor_raw(), "(B) Revised report @Paul");
+        assert_eq!(task.modified_date.as_deref(), Some("2026-05-07"));
+    }
+
+    #[test]
+    fn tab_moves_to_wrapped_notes_and_enter_saves_both_fields() {
+        let mut app = build_app_with_body("2026-05-01 Draft report @Paul\n");
+        apply_action(&mut app, Action::BeginEdit);
+        assert_eq!(app.edit_field(), tuxedo::app::EditField::Task);
+
+        handle_insert(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.edit_field(), tuxedo::app::EditField::Notes);
+        for character in "Confirm with Mayo before sending".chars() {
+            handle_insert(&mut app, key(character));
+        }
+        handle_insert(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.tasks()[0].notes.as_deref(),
+            Some("Confirm with Mayo before sending")
+        );
+        assert!(!app.tasks()[0].editable_raw().contains("Mayo"));
+    }
+
+    #[test]
+    fn new_task_tabs_through_notes_and_already_done_before_saving() {
+        let mut app = build_app_with_body("Existing @Paul\n");
+        apply_action(&mut app, Action::BeginAdd);
+        app.draft_set("Captured completed work @Personal".into());
+
+        handle_insert(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.edit_field(), tuxedo::app::EditField::Notes);
+        for character in "Useful completion context".chars() {
+            handle_insert(&mut app, key(character));
+        }
+
+        handle_insert(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.edit_field(), tuxedo::app::EditField::AlreadyDone);
+        handle_insert(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.add_already_done());
+        assert_eq!(app.mode, Mode::Insert, "checkbox Enter must not submit");
+        assert_eq!(app.tasks().len(), 1);
+
+        handle_insert(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.edit_field(), tuxedo::app::EditField::Task);
+        handle_insert(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(app.mode, Mode::Normal);
+        let added = app.tasks().last().expect("task should be added");
+        assert!(added.done);
+        assert_eq!(added.notes.as_deref(), Some("Useful completion context"));
+        assert_eq!(app.cur_abs(), Some(app.tasks().len() - 1));
+    }
+
+    #[test]
+    fn add_dialog_already_done_checkbox_is_mouse_clickable() {
+        let mut app = build_app_with_body("Existing @Paul\n");
+        apply_action(&mut app, Action::BeginAdd);
+        app.draft_set("Completed capture @Paul".into());
+        let screen = screen();
+        let areas = ui::frame_areas(screen, &app);
+        let dlg = ui::insert_dialog_rect(screen, areas.center, &app);
+        let click = (dlg.y..dlg.y.saturating_add(dlg.height))
+            .flat_map(|y| (dlg.x..dlg.x.saturating_add(dlg.width)).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                ui::dialog::hit_insert(dlg, screen, &app, x, y)
+                    == Some(ui::dialog::DialogHit::AddAlreadyDone)
+            })
+            .expect("checkbox should have a hit target");
+        let mut tracker = ClickTracker::default();
+
+        assert!(handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: click.0,
+                row: click.1,
+                modifiers: KeyModifiers::NONE,
+            },
+            screen,
+            &mut tracker,
+            Instant::now(),
+        ));
+        assert!(app.add_already_done());
+        assert_eq!(app.edit_field(), tuxedo::app::EditField::AlreadyDone);
+    }
+
+    #[test]
+    fn slow_or_cross_task_clicks_do_not_open_editor() {
+        let mut app = build_app();
+        app.prefs.density = Density::Compact;
+        app.prefs.sort = Sort::File;
+        app.recompute_visible();
+        let body = ui::list::body_area(ui::frame_areas(screen(), &app).center);
+        let mut tracker = ClickTracker::default();
+        let start = Instant::now();
+        let click_at = |row| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: body.x.saturating_add(2),
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        handle_mouse(&mut app, click_at(body.y), screen(), &mut tracker, start);
+        handle_mouse(
+            &mut app,
+            click_at(body.y.saturating_add(1)),
+            screen(),
+            &mut tracker,
+            start + Duration::from_millis(100),
+        );
+        assert_eq!(app.mode, Mode::Normal);
+        handle_mouse(
+            &mut app,
+            click_at(body.y.saturating_add(1)),
+            screen(),
+            &mut tracker,
+            start + Duration::from_millis(100) + DOUBLE_CLICK_WINDOW + Duration::from_millis(1),
+        );
+        assert_eq!(app.mode, Mode::Normal);
     }
 
     #[test]
@@ -2540,7 +2575,7 @@ mod tests {
         app.open_priority_chooser();
 
         let areas = ui::frame_areas(screen(), &app);
-        let dlg = ui::insert_dialog_rect(screen(), areas.center);
+        let dlg = ui::insert_dialog_rect(screen(), areas.center, &app);
         let x = dlg.x.saturating_add(6);
         let y = dlg.y.saturating_add(dlg.height).saturating_add(1);
         assert!(handle_click(&mut app, x, y, screen()));
@@ -2572,7 +2607,28 @@ mod tests {
         handle_insert(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let task = app.tasks().last().expect("task should be saved");
         assert_eq!(task.rec.as_deref(), Some("+1d"));
+        assert_eq!(task.due.as_deref(), Some("2026-05-07"));
         assert_eq!(task.contexts, vec!["Paul"]);
+    }
+
+    #[test]
+    fn weekday_rec_colon_task_starts_due_today() {
+        let mut app = build_app();
+        app.mode = Mode::Insert;
+        app.draft_clear();
+
+        for c in "Exercise rec:1b".chars() {
+            handle_insert(&mut app, key(c));
+        }
+        let state = app.recurrence_state().expect("builder should stay visible");
+        assert!(!state.strict);
+        assert_eq!(state.unit, tuxedo::recurrence::RecUnit::BusinessDay);
+
+        handle_insert(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let task = app.tasks().last().expect("task should be saved");
+        assert_eq!(task.rec.as_deref(), Some("1b"));
+        assert_eq!(task.due.as_deref(), Some("2026-05-07"));
+        assert!(task.raw.contains("due:2026-05-07 rec:1b"));
     }
 
     #[test]
@@ -2604,94 +2660,12 @@ mod tests {
                 modifiers: KeyModifiers::NONE,
             },
             screen(),
+            &mut ClickTracker::default(),
+            Instant::now(),
         );
 
         assert!(!changed);
         assert_eq!(app.tasks()[0].raw, "a");
-    }
-
-    /// Build an isolated App rooted in a fresh temp dir, optionally seeding
-    /// done.txt and waiting for the startup loader to land.
-    fn build_app_with_archive(todo_raw: &str, done_raw: Option<&str>) -> App {
-        use std::time::{Duration, Instant};
-        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("tuxedo-bindings-{}-{}", std::process::id(), n));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create test dir");
-        let todo_path = dir.join("todo.txt");
-        std::fs::write(&todo_path, todo_raw).expect("write todo.txt");
-        if let Some(body) = done_raw {
-            std::fs::write(dir.join("done.txt"), body).expect("write done.txt");
-        }
-        let mut app = App::new(
-            todo_path,
-            todo_raw.into(),
-            "2026-05-06".into(),
-            Config::default(),
-        );
-        if done_raw.is_some() {
-            // Drain the startup archive loader so app.archive is populated.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                let _ = app.poll_archive();
-                if !app.archive().is_empty() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            assert!(!app.archive().is_empty(), "archive failed to load in time");
-        }
-        app
-    }
-
-    #[test]
-    fn cursor_navigation_works_in_archive() {
-        let mut app = build_app_with_archive(
-            "a due:2026-05-04\nb due:2026-05-06\nc due:2026-05-08\n",
-            Some("x 2026-05-01 2026-04-01 first\nx 2026-05-02 2026-04-02 second\n"),
-        );
-        app.set_view(View::Archive);
-        assert_eq!(app.cursor, 0);
-        apply_action(&mut app, Action::CursorDown);
-        assert_eq!(app.cursor, 1, "Archive view must allow CursorDown");
-        apply_action(&mut app, Action::CursorTop);
-        assert_eq!(app.cursor, 0);
-    }
-
-    #[test]
-    fn archive_x_unarchives_task_under_cursor() {
-        let mut app = build_app_with_archive("a\n", Some("x 2026-05-02 2026-04-02 done one\n"));
-        app.set_view(View::Archive);
-        apply_action(&mut app, Action::ToggleComplete);
-        assert_eq!(app.archive().len(), 0, "task must leave the archive");
-        assert!(
-            app.tasks()
-                .iter()
-                .any(|t| t.raw.contains("done one") && !t.done),
-            "un-completed entry must rejoin live tasks"
-        );
-    }
-
-    #[test]
-    fn archive_dd_permanently_deletes_task_under_cursor() {
-        let mut app = build_app_with_archive("a\n", Some("x 2026-05-02 2026-04-02 done one\n"));
-        app.set_view(View::Archive);
-        apply_action(&mut app, Action::Delete);
-        assert_eq!(app.archive().len(), 0);
-        assert_eq!(app.tasks().len(), 1, "todo.txt must be untouched");
-    }
-
-    #[test]
-    fn archive_e_and_p_flash_readonly() {
-        let mut app = build_app_with_archive("a\n", Some("x 2026-05-02 2026-04-02 done one\n"));
-        app.set_view(View::Archive);
-        apply_action(&mut app, Action::BeginEdit);
-        assert_eq!(app.flash_active(), Some("read-only in archive"));
-        apply_action(&mut app, Action::CyclePriority);
-        assert_eq!(app.flash_active(), Some("read-only in archive"));
-        assert!(app.archive().tasks()[0].done);
     }
 
     #[test]

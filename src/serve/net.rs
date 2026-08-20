@@ -1,13 +1,8 @@
-//! Network helpers for `tuxedo serve`: LAN-IP discovery, token
-//! generation, form-encoded body decoding, and the atomic append to
-//! `inbox.txt` that the POST handler uses.
+//! Network helpers for the browser workspace: LAN-IP discovery, token generation,
+//! constant-time token comparison, and legacy form-body decoding.
 
-use std::fs::OpenOptions;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
-use std::path::Path;
-
-use crate::inbox;
 
 /// Discover the LAN IP the user's machine is reachable on, using the
 /// classic "connect a UDP socket somewhere routable and read back the
@@ -117,47 +112,6 @@ fn hex_value(b: u8) -> Option<u8> {
     }
 }
 
-/// Append one line to the sibling `inbox.txt`. Uses `O_APPEND` under
-/// [`inbox::acquire_lock`] so concurrent producers and the TUI drain
-/// serialize: the drain's rename can't strand a pending writer's data
-/// on an unlinked inode, and two writers can't tear each other's
-/// lines. The line is trimmed and a trailing newline is added
-/// regardless of what the caller passed.
-pub fn append_to_inbox(todo_path: &Path, line: &str) -> io::Result<()> {
-    let inbox_path = inbox::path_for(todo_path);
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty"));
-    }
-    let _lock = inbox::acquire_lock(todo_path)?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(&inbox_path)?;
-    // If a previous external producer left the file without a trailing
-    // newline (our own writes always end with one), prepend a newline so
-    // we don't concatenate this line onto the prior one. The lock makes
-    // the size + last-byte read consistent with the upcoming write.
-    let needs_leading_nl = match file.metadata() {
-        Ok(m) if m.len() > 0 => {
-            file.seek(SeekFrom::End(-1))?;
-            let mut last = [0u8; 1];
-            file.read_exact(&mut last)?;
-            last[0] != b'\n'
-        }
-        _ => false,
-    };
-    let mut buf = Vec::with_capacity(trimmed.len() + 2);
-    if needs_leading_nl {
-        buf.push(b'\n');
-    }
-    buf.extend_from_slice(trimmed.as_bytes());
-    buf.push(b'\n');
-    file.write_all(&buf)?;
-    Ok(())
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -216,54 +170,6 @@ mod tests {
             parse_form_text("garbage&text=after-garbage"),
             Some("after-garbage".into()),
         );
-    }
-
-    #[test]
-    fn append_creates_inbox_when_missing() {
-        let dir = std::env::temp_dir().join(format!(
-            "tuxedo-serve-append-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let todo_path = dir.join("todo.txt");
-        std::fs::write(&todo_path, "").unwrap();
-        append_to_inbox(&todo_path, "  buy milk  ").unwrap();
-        let body = std::fs::read_to_string(dir.join("inbox.txt")).unwrap();
-        assert_eq!(body, "buy milk\n");
-        append_to_inbox(&todo_path, "call mom").unwrap();
-        let body = std::fs::read_to_string(dir.join("inbox.txt")).unwrap();
-        assert_eq!(body, "buy milk\ncall mom\n");
-    }
-
-    #[test]
-    fn append_rejects_empty_line() {
-        let dir =
-            std::env::temp_dir().join(format!("tuxedo-serve-append-empty-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let todo_path = dir.join("todo.txt");
-        std::fs::write(&todo_path, "").unwrap();
-        assert!(append_to_inbox(&todo_path, "   ").is_err());
-    }
-
-    #[test]
-    fn append_inserts_leading_newline_when_prior_content_lacks_one() {
-        // Some external producer may have written `inbox.txt` without a
-        // trailing newline. Our append must not concatenate onto that
-        // dangling line — both lines have to land separately so the
-        // drain parses them as distinct tasks.
-        let dir =
-            std::env::temp_dir().join(format!("tuxedo-serve-append-noeol-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let todo_path = dir.join("todo.txt");
-        std::fs::write(&todo_path, "").unwrap();
-        let inbox = dir.join("inbox.txt");
-        std::fs::write(&inbox, "dangling").unwrap();
-        append_to_inbox(&todo_path, "next").unwrap();
-        assert_eq!(std::fs::read_to_string(&inbox).unwrap(), "dangling\nnext\n");
     }
 
     #[test]

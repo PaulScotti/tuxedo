@@ -2,35 +2,35 @@
 source: tests/snapshots.rs
 expression: buffer_to_text(&buf)
 ---
- FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  18 tas DETAIL                           
+ FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  20 tas DETAIL                           
                                                                                                     
- PROJECTS                  (2)  PRIORITY A  ────────────────────── priority  (A)                    
-   +work             4      1 ▸ (A) Finish Q2 board deck +work @la created   2026-05-01             
-   +health           3      2   (A) Call dentist to reschedule cle due       2026-05-06  today      
-   +finance          2     (3)  PRIORITY B  ────────────────────── projects  +work                  
-   +home             1      3   (B) Review pull requests for auth  contexts  @laptop                
-   +learning         1      4   (B) Renew passport before summer t                                  
-   +personal         1      5   (B) Draft hiring rubric for senior RAW                              
-   +travel           1     (2)  PRIORITY C  ──────────────────────                                  
-                            6   (C) Pay quarterly estimated taxes  (A) 2026-05-01 Finish Q2 board   
- COMBOS                     7   (C) Order new running shoes +healt deck +work @laptop               
-   Paul+Personal     0     (8)  NO PRIORITY  ───────────────────── due:2026-05-06                   
-   Employees        15      8       Migrate analytics to new pipel                                  
-   C-Suite           0      9       Pay rent due:2026-05-15 rec:+1                                  
-   No Context        1     10       Pick up dry cleaning @errands                                   
-                           11       Schedule annual physical @phon CALENDAR                         
- CONTEXTS                  12       Read "Designing Data-Intensive                                  
-   @errands          4     13       Send thank-you note to mentor  gcal not loaded                  
-   @home             4     14       Plan Saturday hike with K. @ph                                  
-   @laptop           4     15       Replace bathroom faucet washer                                  
-   @phone            3     (3)  DONE  ────────────────────────────                                  
-                           16 ✓     Submit expense report +work @l                                  
-                           17 ✓     Renew domain registration +wor                                  
-                           18 ✓     Book flights for July trip +tr                                  
-                                                                                                    
-                                                                                                    
-                                                                                                    
-                                                                                                    
+ COMBOS                    (4)  PRIORITY A  ────────────────────── priority  (A)                    
+   Work             19      1 ▾ ▸ (A) Finish Q2 board deck @laptop created   2026-05-01             
+   Paul+Personal     0      2    ↳       Refresh operating metrics last modified  2026-05-01        
+   Employees        18      3    ↳       Tighten the product narra due       2026-05-06  today      
+   C-Suite           0      4     (A) Call dentist to reschedule c contexts  @laptop                
+   No Context        1     (5)  PRIORITY B  ──────────────────────                                  
+                            5 ▾   (B) Ship the auth refactor @lapt RAW                              
+ CONTEXTS                   6    ↳       Review pull requests @lap                                  
+   @laptop           7      7    ↳       Run the migration smoke t (A) 2026-05-01 Finish Q2 board   
+   @errands          4      8     (B) Renew passport before summer deck @laptop due:2026-05-06      
+   @home             4      9     (B) Draft hiring rubric for seni                                  
+   @phone            3     (2)  PRIORITY C  ──────────────────────                                  
+                           10     (C) Pay quarterly estimated taxe                                  
+                           11     (C) Order new running shoes @err                                  
+                           (7)  NO PRIORITY  ───────────────────── CALENDAR                         
+                           12         Pay rent due:2026-05-15 rec:                                  
+                           13         Pick up dry cleaning @errand gcal not loaded                  
+                           14         Schedule annual physical @ph                                  
+                           15         Read "Designing Data-Intensi                                  
+                           16         Send thank-you note to mento                                  
+                           17         Plan Saturday hike with K. @                                  
+                           18         Replace bathroom faucet wash                                  
+                           (2)  DONE  ────────────────────────────                                  
+                           19   ✓     Submit expense report @lapto                                  
+                           20   ✓     Renew domain registration @l                                  
                                                                                                     
                                                                                                     
- NORMAL   j/k · n new · r reschedule · x done · / search · ? 18 open · 2026-05-06 · tuxedo 2026.7.1
+                                                                                                    
+                                                                                                    
+ NORMAL   ↑↓ select · Enter edit · c copy · n new · N child ·20 open · 2026-05-06 · tuxedo 2026.7.2

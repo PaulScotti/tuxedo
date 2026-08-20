@@ -4,6 +4,8 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, GcalTodayStatus};
 use crate::gcal::SyncedTaskEvent;
@@ -16,11 +18,6 @@ const CALENDAR_BLOCK_MINUTES: usize = 15;
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme();
     super::fill_bg(frame, area, Style::default().bg(theme.panel));
-
-    if let Some(project) = app.project_display_for_filter() {
-        crate::ui::project::render_compact(frame, area, theme, &project);
-        return;
-    }
 
     let [detail_area, calendar_area] =
         Layout::vertical([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)]).areas(area);
@@ -94,14 +91,22 @@ fn build_detail_lines<'a>(
             priority_value,
         ],
     ));
-    if !t.notes.is_empty() {
-        rows.push(line_panel(
-            theme,
-            vec![
-                Span::styled(" notes     ", Style::default().fg(theme.dim)),
-                Span::styled(t.notes.join(" · "), Style::default().fg(theme.accent)),
-            ],
-        ));
+    if let Some(notes) = t.notes.as_deref() {
+        let label = " notes     ";
+        let continuation = "           ";
+        let note_width = wrap_w.saturating_sub(label.len()).max(1);
+        for (index, line) in wrap_plain_text(notes, note_width).into_iter().enumerate() {
+            rows.push(line_panel(
+                theme,
+                vec![
+                    Span::styled(
+                        if index == 0 { label } else { continuation },
+                        Style::default().fg(theme.dim),
+                    ),
+                    Span::styled(line, Style::default().fg(theme.fg)),
+                ],
+            ));
+        }
     }
     rows.push(line_panel(
         theme,
@@ -109,6 +114,16 @@ fn build_detail_lines<'a>(
             Span::styled(" created   ", Style::default().fg(theme.dim)),
             Span::styled(
                 t.created_date.as_deref().unwrap_or("—"),
+                Style::default().fg(theme.fg),
+            ),
+        ],
+    ));
+    rows.push(line_panel(
+        theme,
+        vec![
+            Span::styled(" last modified  ", Style::default().fg(theme.dim)),
+            Span::styled(
+                t.inferred_modified_date().unwrap_or("—"),
                 Style::default().fg(theme.fg),
             ),
         ],
@@ -133,20 +148,18 @@ fn build_detail_lines<'a>(
             ],
         ));
     }
-    rows.push(line_panel(
-        theme,
-        vec![
-            Span::styled(" projects  ", Style::default().fg(theme.dim)),
-            Span::styled(
-                t.projects
-                    .iter()
-                    .map(|p| format!("+{p}"))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                Style::default().fg(theme.project),
-            ),
-        ],
-    ));
+    if t.depth > 0 {
+        rows.push(line_panel(
+            theme,
+            vec![
+                Span::styled(" nesting   ", Style::default().fg(theme.dim)),
+                Span::styled(
+                    format!("level {}", t.depth),
+                    Style::default().fg(theme.subtask),
+                ),
+            ],
+        ));
+    }
     rows.push(line_panel(
         theme,
         vec![
@@ -246,9 +259,6 @@ fn style_raw_token<'a>(
     if is_url_token(token) {
         return Span::styled(token, url_token_style(task.done, theme));
     }
-    if token.len() > 1 && token.starts_with('+') {
-        return Span::styled(token, Style::default().fg(theme.project));
-    }
     if token.len() > 1 && token.starts_with('@') {
         return Span::styled(token, Style::default().fg(theme.context));
     }
@@ -266,7 +276,11 @@ fn wrap_words(s: &str, width: usize) -> Vec<Vec<&str>> {
     let mut out: Vec<Vec<&str>> = Vec::new();
     let mut acc: Vec<&str> = Vec::new();
     let mut acc_len = 0;
-    for word in todo::tokens(s).into_iter().map(|token| token.raw) {
+    for word in todo::tokens(s)
+        .into_iter()
+        .filter(|token| !todo::is_internal_metadata_token(token))
+        .map(|token| token.raw)
+    {
         let wlen = word.chars().count();
         let extra = if acc.is_empty() { 0 } else { 1 };
         if acc_len + wlen + extra > width && !acc.is_empty() {
@@ -283,6 +297,47 @@ fn wrap_words(s: &str, width: usize) -> Vec<Vec<&str>> {
         out.push(acc);
     }
     out
+}
+
+fn wrap_plain_text(s: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0usize;
+    for word in s.split_whitespace() {
+        let word_width = UnicodeWidthStr::width(word);
+        if !current.is_empty() && current_width.saturating_add(1 + word_width) <= width {
+            current.push(' ');
+            current.push_str(word);
+            current_width += 1 + word_width;
+            continue;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+            current_width = 0;
+        }
+        if word_width <= width {
+            current.push_str(word);
+            current_width = word_width;
+            continue;
+        }
+        for grapheme in word.graphemes(true) {
+            let grapheme_width = UnicodeWidthStr::width(grapheme);
+            if current_width > 0 && current_width.saturating_add(grapheme_width) > width {
+                lines.push(std::mem::take(&mut current));
+                current_width = 0;
+            }
+            current.push_str(grapheme);
+            current_width = current_width.saturating_add(grapheme_width);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 fn build_gcal_lines(
@@ -445,6 +500,60 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn detail_separates_created_and_modified_without_leaking_raw_metadata() {
+        let task = todo::parse_line("2026-05-01 Draft report @Paul modified:2026-07-20").unwrap();
+        let lines = build_detail_lines(&crate::theme::MUTED, Some(&task), "2026-07-20", 80);
+        let text = lines.iter().map(line_text).collect::<Vec<_>>();
+
+        assert!(
+            text.iter()
+                .any(|line| line.contains("created") && line.contains("2026-05-01"))
+        );
+        assert!(
+            text.iter()
+                .any(|line| line.contains("last modified") && line.contains("2026-07-20"))
+        );
+        assert!(!text.iter().any(|line| line.contains("modified:")));
+
+        let legacy = todo::parse_line("2026-05-01 Legacy task").unwrap();
+        let legacy_text = build_detail_lines(&crate::theme::MUTED, Some(&legacy), "2026-07-20", 80)
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>();
+        assert!(
+            legacy_text
+                .iter()
+                .any(|line| line.contains("last modified") && line.contains("2026-05-01"))
+        );
+
+        let undated = todo::parse_line("Undated legacy task").unwrap();
+        let undated_text =
+            build_detail_lines(&crate::theme::MUTED, Some(&undated), "2026-07-20", 80)
+                .iter()
+                .map(line_text)
+                .collect::<Vec<_>>();
+        assert!(
+            undated_text
+                .iter()
+                .any(|line| line.contains("last modified") && line.contains('—'))
+        );
+    }
+
+    #[test]
+    fn detail_wraps_all_inline_notes_and_hides_the_storage_token_from_raw() {
+        let task = todo::parse_line(
+            r#"2026-05-01 Draft @Paul notes:"Confirm the exact owner with Cleveland Clinic before sending the final message""#,
+        )
+        .unwrap();
+        let lines = build_detail_lines(&crate::theme::MUTED, Some(&task), "2026-07-20", 24);
+        let text = lines.iter().map(line_text).collect::<Vec<_>>();
+        assert!(text.iter().any(|line| line.contains(" notes     Confirm")));
+        assert!(text.iter().any(|line| line.contains("Cleveland")));
+        assert!(text.iter().any(|line| line.contains("final message")));
+        assert!(text.iter().all(|line| !line.contains("notes:")));
     }
 
     #[test]

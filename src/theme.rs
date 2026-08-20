@@ -25,7 +25,7 @@ pub struct Theme {
     pub pri_c: Color,
     pub pri_d: Color,
     pub pri_other: Color,
-    pub project: Color,
+    pub subtask: Color,
     pub context: Color,
     pub due: Color,
     pub overdue: Color,
@@ -80,7 +80,7 @@ pub const MUTED: Theme = Theme {
     pri_c: rgb(0x7a, 0xa6, 0x7a),
     pri_d: rgb(0x7a, 0x9e, 0xc9),
     pri_other: rgb(0x9a, 0x8f, 0xc4),
-    project: rgb(0x7f, 0xb3, 0xa8),
+    subtask: rgb(0x7f, 0xb3, 0xa8),
     context: rgb(0xc8, 0x9a, 0x6e),
     due: rgb(0xd4, 0xb0, 0x6a),
     overdue: rgb(0xe0, 0x7a, 0x7a),
@@ -109,7 +109,7 @@ pub const DAWN: Theme = Theme {
     pri_c: rgb(0x5a, 0x7a, 0x3a),
     pri_d: rgb(0x3a, 0x6a, 0x8a),
     pri_other: rgb(0x7a, 0x4a, 0x8a),
-    project: rgb(0x3a, 0x7a, 0x6a),
+    subtask: rgb(0x3a, 0x7a, 0x6a),
     context: rgb(0xa3, 0x5d, 0x3a),
     due: rgb(0xa3, 0x72, 0x2a),
     overdue: rgb(0xb8, 0x48, 0x3a),
@@ -138,7 +138,7 @@ pub const NORD: Theme = Theme {
     pri_c: rgb(0xa3, 0xbe, 0x8c),
     pri_d: rgb(0x81, 0xa1, 0xc1),
     pri_other: rgb(0xb4, 0x8e, 0xad),
-    project: rgb(0xa3, 0xbe, 0x8c),
+    subtask: rgb(0xa3, 0xbe, 0x8c),
     context: rgb(0xd0, 0x87, 0x70),
     due: rgb(0xeb, 0xcb, 0x8b),
     overdue: rgb(0xbf, 0x61, 0x6a),
@@ -167,7 +167,7 @@ pub const MATRIX: Theme = Theme {
     pri_c: rgb(0x9f, 0xff, 0x9f),
     pri_d: rgb(0x7f, 0xd0, 0xff),
     pri_other: rgb(0xcf, 0x9f, 0xff),
-    project: rgb(0x9f, 0xff, 0x9f),
+    subtask: rgb(0x9f, 0xff, 0x9f),
     context: rgb(0xff, 0xb5, 0x6e),
     due: rgb(0xff, 0xd6, 0x6e),
     overdue: rgb(0xff, 0x8c, 0x8c),
@@ -196,7 +196,7 @@ pub const TERMINAL: Theme = Theme {
     pri_c: Color::Green,
     pri_d: Color::Blue,
     pri_other: Color::Magenta,
-    project: Color::Green,
+    subtask: Color::Green,
     context: Color::Yellow,
     due: Color::Yellow,
     overdue: Color::Red,
@@ -371,7 +371,7 @@ fn parse_theme(s: &str) -> Result<Theme, String> {
         pri_c: get("pri_c")?,
         pri_d: get("pri_d")?,
         pri_other: get("pri_other")?,
-        project: get("project")?,
+        subtask: get("subtask")?,
         context: get("context")?,
         due: get("due")?,
         overdue: get("overdue")?,
@@ -400,7 +400,7 @@ const COLOR_FIELDS: &[&str] = &[
     "pri_c",
     "pri_d",
     "pri_other",
-    "project",
+    "subtask",
     "context",
     "due",
     "overdue",
@@ -462,7 +462,7 @@ pri_b = #b58900
 pri_c = #859900
 pri_d = #268bd2
 pri_other = #6c71c4
-project = #859900
+subtask = #859900
 context = #cb4b16
 due = #b58900
 overdue = #dc322f

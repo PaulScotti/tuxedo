@@ -16,7 +16,7 @@ use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
 
-use tuxedo::app::{App, Density, Mode, View};
+use tuxedo::app::{App, Density, Mode};
 use tuxedo::config::Config;
 use tuxedo::sample;
 use tuxedo::theme;
@@ -49,32 +49,28 @@ fn main() -> std::io::Result<()> {
     // 1. Default list view, fresh sample data, cursor on first task.
     save(&make(), &out.join("list.svg"))?;
 
-    // 2. Archive view — completed tasks grouped by completion date.
-    let mut app = make();
-    app.set_view(View::Archive);
-    save(&app, &out.join("archive.svg"))?;
-
-    // 3. Help overlay.
+    // 2. Help overlay.
     let mut app = make();
     app.mode = Mode::Help;
     save(&app, &out.join("help.svg"))?;
 
-    // 4. List with an active project filter — sidebar shows the selection.
+    // 3. List with an active context filter — sidebar shows the selection,
+    // while matching task trees retain their structural indentation.
     let mut app = make();
-    app.set_project_filter(Some("work".to_string()));
+    app.set_context_filter(Some("laptop".to_string()));
     save(&app, &out.join("filter.svg"))?;
 
-    // 5. Command palette — opened mid-list with "arch" typed, showing how
+    // 4. Command palette — opened mid-list with "filter" typed, showing how
     // the ranker surfaces start-of-label hits first, then word-boundary,
     // then mid-word.
     let mut app = make();
     app.command_palette.open(Mode::Normal);
     app.mode = Mode::CommandPalette;
-    app.draft_set("arch".to_string());
-    app.command_palette.refresh("arch");
+    app.draft_set("filter".to_string());
+    app.command_palette.refresh("filter");
     save(&app, &out.join("command-palette.svg"))?;
 
-    // 6. Empty state — fresh file, cell-bowtie logo and quick-start panel.
+    // 5. Empty state — fresh file, cell-bowtie logo and quick-start panel.
     // Sidebars hidden so the centered panel reads as the focal point.
     let mut app = App::new(
         PathBuf::from("/tmp/tuxedo-screenshots-empty.txt"),
@@ -87,7 +83,7 @@ fn main() -> std::io::Result<()> {
     app.prefs.layout.right = false;
     save(&app, &out.join("empty.svg"))?;
 
-    // 7. List view in every built-in theme — for the README's themes section.
+    // 6. List view in every built-in theme — for the README's themes section.
     for (i, t) in theme::BUILT_IN.iter().enumerate() {
         let mut app = make();
         app.prefs.set_theme_idx(i);

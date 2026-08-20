@@ -1,7 +1,6 @@
 use std::io;
 
 use super::types::{Density, Sort, WeekStart};
-use crate::ai_project::Settings as AiProjectSettings;
 use crate::config::Config;
 use crate::theme::{self, Theme};
 
@@ -39,12 +38,10 @@ pub struct Prefs {
     /// Config-only (no in-app toggle); see `Config::hidden_keys`.
     pub hidden_keys: Vec<String>,
     pub week_start: WeekStart,
-    pub ai_project: AiProjectSettings,
 }
 
 impl Prefs {
     pub fn from_config(cfg: Config) -> Self {
-        let ai_project = AiProjectSettings::from_config(&cfg);
         let theme_idx = cfg
             .theme
             .as_deref()
@@ -64,7 +61,6 @@ impl Prefs {
             show_future: cfg.show_future.unwrap_or(false),
             hidden_keys: cfg.hidden_keys,
             week_start: cfg.week_start.unwrap_or_default(),
-            ai_project,
         }
     }
 
@@ -145,7 +141,7 @@ impl Prefs {
     /// about reporting can `let _ = prefs.save();`.
     ///
     /// Loads the on-disk config first so non-pref fields (like
-    /// `share_token` / `share_port`, owned by the capture server) are
+    /// `share_token` / `share_port`, owned by the browser workspace) are
     /// preserved across pref toggles.
     pub fn save(&self) -> io::Result<()> {
         let mut cfg = Config::load();
@@ -176,8 +172,5 @@ mod tests {
         assert!(!prefs.layout.right);
         assert!(prefs.show_done);
         assert_eq!(prefs.week_start, WeekStart::Sunday);
-        assert!(!prefs.ai_project.enabled);
-        assert_eq!(prefs.ai_project.model, crate::ai_project::DEFAULT_MODEL);
-        assert!(!prefs.ai_project.allow_new);
     }
 }

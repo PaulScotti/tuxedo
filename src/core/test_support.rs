@@ -8,11 +8,14 @@ pub(crate) fn test_path() -> std::path::PathBuf {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static N: AtomicUsize = AtomicUsize::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("tuxedo-core-test-{}-{}.txt", std::process::id(), n))
+    let dir = std::env::temp_dir().join(format!("tuxedo-core-test-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("todo.txt")
 }
 
-/// Build a `Store` rooted at a fresh temp file seeded with `raw`. Archive loads
-/// synchronously (`open_sync`), and today is fixed at 2026-05-06.
+/// Build a `Store` rooted at a fresh temp file seeded with `raw`. Today is
+/// fixed at 2026-05-06.
 pub(crate) fn build_store(raw: &str) -> Store {
     let path = test_path();
     std::fs::write(&path, raw).unwrap();

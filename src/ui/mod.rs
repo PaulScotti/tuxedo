@@ -3,10 +3,9 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::widgets::{Block, Clear};
 
-use crate::app::{App, Mode, View};
+use crate::app::{App, Mode};
 use crate::todo::Task;
 
-pub mod archive;
 pub mod command_palette;
 pub mod detail;
 pub mod dialog;
@@ -17,7 +16,6 @@ pub mod help;
 pub mod hyperlinks;
 pub mod list;
 pub mod logo;
-pub mod project;
 pub mod settings;
 pub mod share;
 pub mod status;
@@ -90,10 +88,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if let Some(la) = left_area {
         filters::render(frame, la, app);
     }
-    match app.view() {
-        View::List => list::render(frame, center_area, app),
-        View::Archive => archive::render(frame, center_area, app),
-    }
+    list::render(frame, center_area, app);
     if let Some(ra) = right_area {
         detail::render(frame, ra, app);
     }
@@ -109,7 +104,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     // Overlays
     match app.mode {
         Mode::Insert => {
-            let dlg = insert_dialog_rect(area, center_area);
+            let dlg = insert_dialog_rect(area, center_area, app);
             frame.render_widget(Clear, dlg);
             dialog::render(frame, dlg, app);
             // At most one overlay shows at a time. The autocomplete popup is
@@ -128,11 +123,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
             frame.render_widget(Clear, body_area);
             settings::render(frame, body_area, app);
         }
-        Mode::PromptProject | Mode::PromptContext | Mode::PromptSaveFilter => {
+        Mode::PromptContext | Mode::PromptSaveFilter => {
             let r = prompt_rect(area);
             frame.render_widget(Clear, r);
             dialog::render_prompt(frame, r, app);
-            if matches!(app.mode, Mode::PromptProject | Mode::PromptContext) {
+            if app.mode == Mode::PromptContext {
                 dialog::render_autocomplete(frame, r, area, app);
             }
         }
@@ -150,31 +145,6 @@ pub fn draw(frame: &mut Frame, app: &App) {
             let r = palette_rect(area);
             frame.render_widget(Clear, r);
             theme_picker::render(frame, r, app);
-        }
-        Mode::ProjectDashboard | Mode::ProjectEdit => {
-            frame.render_widget(Clear, body_area);
-            if let Some(project) = app.project_display_for_dashboard() {
-                project::render_dashboard(
-                    frame,
-                    body_area,
-                    theme,
-                    &project,
-                    app.project_dashboard_cursor(),
-                    app.project_dashboard_scroll_cell(),
-                );
-            }
-            if app.mode == Mode::ProjectEdit {
-                let r = prompt_rect(area);
-                frame.render_widget(Clear, r);
-                project::render_editor(
-                    frame,
-                    r,
-                    theme,
-                    app.project_edit_label(),
-                    app.draft.text(),
-                    app.draft.cursor(),
-                );
-            }
         }
         Mode::Welcome => {
             let r = welcome_rect(area);
@@ -199,15 +169,23 @@ pub fn frame_areas(area: Rect, app: &App) -> FrameAreas {
     let show_right = app.prefs.layout.right;
     let left_w = if show_left { LEFT_PANE_W } else { 0 };
     let right_w = if show_right { RIGHT_PANE_W } else { 0 };
+    // When both panes are explicitly open on a narrower terminal, preserve
+    // their readable fixed widths and let the task list absorb the squeeze.
+    // A fixed 40-column center would otherwise make ratatui truncate the
+    // right pane first, hiding the detail values the user just requested.
+    let center_min = body_area
+        .width
+        .saturating_sub(left_w.saturating_add(right_w))
+        .clamp(1, MIN_BODY_W);
 
     let constraints = match (show_left, show_right) {
         (true, true) => vec![
             Constraint::Length(left_w),
-            Constraint::Min(MIN_BODY_W),
+            Constraint::Min(center_min),
             Constraint::Length(right_w),
         ],
-        (true, false) => vec![Constraint::Length(left_w), Constraint::Min(MIN_BODY_W)],
-        (false, true) => vec![Constraint::Min(MIN_BODY_W), Constraint::Length(right_w)],
+        (true, false) => vec![Constraint::Length(left_w), Constraint::Min(center_min)],
+        (false, true) => vec![Constraint::Min(center_min), Constraint::Length(right_w)],
         (false, false) => vec![Constraint::Min(1)],
     };
     let chunks = Layout::horizontal(constraints).split(body_area);
@@ -228,10 +206,18 @@ pub fn frame_areas(area: Rect, app: &App) -> FrameAreas {
     }
 }
 
-pub fn insert_dialog_rect(area: Rect, center_area: Rect) -> Rect {
+pub fn insert_dialog_rect(area: Rect, center_area: Rect, app: &App) -> Rect {
     let dlg_w: u16 = (u32::from(center_area.width) * 4 / 5)
         .clamp(u32::from(DIALOG_MIN_W), u32::from(DIALOG_MAX_W)) as u16;
-    centered_in(area, dlg_w, DIALOG_H)
+    let actual_w = dlg_w.min(area.width);
+    let content_w = actual_w
+        .saturating_sub(2)
+        .saturating_sub(dialog::INPUT_PREFIX_W);
+    let desired_h = dialog::edit_dialog_height(app, content_w);
+    // Leave a small glimpse of the underlying task list on ordinary screens;
+    // extremely small terminals still get the full available height.
+    let max_h = area.height.saturating_sub(2).max(DIALOG_H.min(area.height));
+    centered_in(area, dlg_w, desired_h.min(max_h))
 }
 
 pub fn help_rect(area: Rect) -> Rect {
@@ -321,7 +307,21 @@ pub(crate) fn keep_cursor_visible(
 
 #[cfg(test)]
 mod tests {
-    use super::keep_cursor_visible;
+    use super::{frame_areas, keep_cursor_visible};
+    use crate::app::test_support::build_app;
+    use ratatui::layout::Rect;
+
+    #[test]
+    fn narrow_layout_keeps_explicit_detail_pane_readable() {
+        let mut app = build_app("Task\n");
+        app.prefs.layout.left = true;
+        app.prefs.layout.right = true;
+        let areas = frame_areas(Rect::new(0, 0, 80, 24), &app);
+
+        assert_eq!(areas.left.expect("left pane should be open").width, 26);
+        assert_eq!(areas.center.width, 20);
+        assert_eq!(areas.right.expect("right pane should be open").width, 34);
+    }
 
     #[test]
     fn no_scroll_when_content_fits() {

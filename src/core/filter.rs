@@ -3,7 +3,7 @@
 //! These take plain data (`&Task` / `&[Task]` + `Filter`/`Sort` + flags) and
 //! return decisions or orderings. They hold no view state, so both the TUI's
 //! `recompute_visible` (which owns the visible-index cache) and the CLI's
-//! `list`/`listpri`/`listproj`/`listcon` commands reuse them.
+//! `list`/`listpri`/`listcon` commands reuse them.
 
 use std::cmp::Ordering;
 
@@ -20,6 +20,7 @@ use crate::todo::{self, Task};
 pub enum ListDueBucket {
     Overdue,
     Today,
+    Tomorrow,
     ThisWeek,
     NextWeek,
     Later,
@@ -34,6 +35,7 @@ impl ListDueBucket {
         match self {
             ListDueBucket::Overdue => "OVERDUE",
             ListDueBucket::Today => "TODAY",
+            ListDueBucket::Tomorrow => "TOMORROW",
             ListDueBucket::ThisWeek => "THIS WEEK",
             ListDueBucket::NextWeek => "NEXT WEEK",
             ListDueBucket::Later => "LATER",
@@ -88,10 +90,18 @@ pub fn due_bucket_with_week_start(
             let Some((this_week, next_week)) = get_week_cutoff_from(today, week_start) else {
                 return ListDueBucket::Later;
             };
+            let Some(tomorrow) = NaiveDate::parse_from_str(today, "%Y-%m-%d")
+                .ok()
+                .and_then(|date| date.checked_add_days(Days::new(1)))
+                .map(|date| date.to_string())
+            else {
+                return ListDueBucket::Later;
+            };
 
             match d.cmp(today) {
                 Ordering::Less => ListDueBucket::Overdue,
                 Ordering::Equal => ListDueBucket::Today,
+                Ordering::Greater if d == tomorrow => ListDueBucket::Tomorrow,
                 Ordering::Greater if d <= this_week.as_str() => ListDueBucket::ThisWeek,
                 Ordering::Greater if d <= next_week.as_str() => ListDueBucket::NextWeek,
                 Ordering::Greater => ListDueBucket::Later,
@@ -118,15 +128,8 @@ pub fn sort_by_prefs_with_week_start(
     }
 }
 
-/// Project / context / search predicate, shared by every view that honors
-/// user filters. `needle` matches as case-insensitive contiguous task-search
-/// terms against the task body.
+/// Context / combo / search predicate shared by every filtered view.
 pub fn passes_user_filter(t: &Task, filter: &Filter, needle: Option<&str>) -> bool {
-    if let Some(p) = &filter.project
-        && !t.projects.iter().any(|x| x == p)
-    {
-        return false;
-    }
     if let Some(c) = &filter.context
         && !t.contexts.iter().any(|x| x == c)
     {
@@ -138,8 +141,8 @@ pub fn passes_user_filter(t: &Task, filter: &Filter, needle: Option<&str>) -> bo
         return false;
     }
     if let Some(needle) = needle {
-        let body = todo::body_after_priority(&t.raw);
-        if task_match_ci(body, needle).is_none() {
+        let body = todo::without_internal_metadata(todo::body_after_priority(&t.raw));
+        if task_match_ci(&body, needle).is_none() {
             return false;
         }
     }
@@ -149,6 +152,7 @@ pub fn passes_user_filter(t: &Task, filter: &Filter, needle: Option<&str>) -> bo
 pub fn context_group_matches(t: &Task, group: ContextGroup) -> bool {
     let has = |needle: &str| t.contexts.iter().any(|c| context_eq(c, needle));
     match group {
+        ContextGroup::Work => !has("Personal") && !has("JournalClub") && !has("Reading"),
         ContextGroup::PaulPersonal => has("Paul") || has("Personal"),
         ContextGroup::Employees => {
             !t.contexts.is_empty() && !has("Paul") && !has("Personal") && !has("Tanishq")
@@ -288,7 +292,7 @@ fn cmp_due<'a>(
     }
 }
 
-/// Order projects/contexts the same way the filter sidebar does:
+/// Order contexts the same way the filter sidebar does:
 /// count descending, then name ascending. Used by both the picker and
 /// the sidebar so j/k advances visibly down the list.
 pub fn ordered_unique<F>(tasks: &[Task], pick: F) -> Vec<(String, usize)>
@@ -323,10 +327,27 @@ mod tests {
 
     #[test]
     fn unique_values_dedups_and_sorts() {
-        let raw = "(A) 2026-05-01 a +work +health\n2026-05-01 b +work\n2026-05-01 c +health\n";
+        let raw = "(A) 2026-05-01 a @work @health\n2026-05-01 b @work\n2026-05-01 c @health\n";
         let tasks = crate::todo::parse_file(raw);
-        let projects = unique_values(&tasks, |t| &t.projects);
-        assert_eq!(projects, vec!["health".to_string(), "work".to_string()]);
+        let contexts = unique_values(&tasks, |t| &t.contexts);
+        assert_eq!(contexts, vec!["health".to_string(), "work".to_string()]);
+    }
+
+    #[test]
+    fn search_never_matches_internal_modified_metadata() {
+        let task =
+            crate::todo::parse_line("2026-05-01 Draft report modified:2026-07-20T21:30:00.000Z")
+                .expect("valid task");
+        assert!(passes_user_filter(
+            &task,
+            &Filter::default(),
+            Some("Draft report")
+        ));
+        assert!(!passes_user_filter(
+            &task,
+            &Filter::default(),
+            Some("21:30")
+        ));
     }
 
     #[test]
@@ -357,7 +378,7 @@ mod tests {
                    (9) priority overdue due:2026-05-01\n\
                    plain today due:2026-05-06\n\
                    (A) priority today due:2026-05-06\n\
-                   plain this week due:2026-05-07\n\
+                   plain tomorrow due:2026-05-07\n\
                    (1) priority this week due:2026-05-08\n\
                    plain no due\n\
                    (2) priority no due\n\
@@ -374,8 +395,8 @@ mod tests {
                 "plain overdue due:2026-05-04",
                 "(A) priority today due:2026-05-06",
                 "plain today due:2026-05-06",
+                "plain tomorrow due:2026-05-07",
                 "(1) priority this week due:2026-05-08",
-                "plain this week due:2026-05-07",
                 "(2) priority no due",
                 "plain no due",
                 "(P) pending today due:2026-05-06",
@@ -393,6 +414,20 @@ mod tests {
         assert_eq!(
             get_week_cutoff_from("2026-06-18", WeekStart::Monday),
             Some(("2026-06-21".into(), "2026-06-28".into()))
+        );
+    }
+
+    #[test]
+    fn tomorrow_stays_distinct_across_a_week_boundary() {
+        let task = crate::todo::parse_line("Sunday task due:2026-06-21")
+            .expect("static task should parse");
+        assert_eq!(
+            due_bucket_with_week_start(&task, "2026-06-20", WeekStart::Sunday),
+            ListDueBucket::Tomorrow
+        );
+        assert_eq!(
+            due_bucket_with_week_start(&task, "2026-06-20", WeekStart::Monday),
+            ListDueBucket::Tomorrow
         );
     }
 
@@ -496,8 +531,24 @@ mod tests {
              tanishq @Tanishq\n\
              employee @Benjamin\n\
              mixed employee excluded @Benjamin @Paul\n\
-             no context\n",
+             no context\n\
+             journal @JournalClub\n\
+             reading @Reading\n\
+             mixed reading @Paul @Reading\n\
+             lowercase journal @journalclub\n\
+             lowercase reading @reading\n",
         );
+
+        assert!(context_group_matches(&tasks[0], ContextGroup::Work));
+        assert!(!context_group_matches(&tasks[1], ContextGroup::Work));
+        assert!(context_group_matches(&tasks[2], ContextGroup::Work));
+        assert!(context_group_matches(&tasks[3], ContextGroup::Work));
+        assert!(context_group_matches(&tasks[5], ContextGroup::Work));
+        assert!(!context_group_matches(&tasks[6], ContextGroup::Work));
+        assert!(!context_group_matches(&tasks[7], ContextGroup::Work));
+        assert!(!context_group_matches(&tasks[8], ContextGroup::Work));
+        assert!(!context_group_matches(&tasks[9], ContextGroup::Work));
+        assert!(!context_group_matches(&tasks[10], ContextGroup::Work));
 
         assert!(context_group_matches(&tasks[0], ContextGroup::PaulPersonal));
         assert!(context_group_matches(&tasks[1], ContextGroup::PaulPersonal));

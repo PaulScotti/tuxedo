@@ -9,8 +9,8 @@ use anyhow::{Context, Result};
 use crate::app::Filter;
 use crate::core::filter as corefilter;
 use crate::core::{
-    AddOutcome, ArchiveOutcome, CompleteOutcome, DeleteOutcome, EditOutcome, PriorityOutcome,
-    ProjectBatchOutcome, Store, TagOutcome,
+    AddOutcome, CompleteOutcome, DeleteOutcome, EditOutcome, HierarchyOutcome, PriorityOutcome,
+    Store,
 };
 use crate::todo::Task;
 
@@ -41,36 +41,9 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
 
 /// Every recognized subcommand and alias.
 const SUBCOMMANDS: &[&str] = &[
-    "add",
-    "a",
-    "append",
-    "app",
-    "prepend",
-    "prep",
-    "replace",
-    "pri",
-    "p",
-    "depri",
-    "dp",
-    "done",
-    "do",
-    "complete",
-    "del",
-    "rm",
-    "archive",
-    "list",
-    "ls",
-    "listall",
-    "lsa",
-    "listpri",
-    "lsp",
-    "listproj",
-    "lsprj",
-    "listcon",
-    "lsc",
-    "gcal",
-    "site",
-    "projects-ai",
+    "add", "a", "subtask", "indent", "outdent", "append", "app", "prepend", "prep", "replace",
+    "pri", "p", "depri", "dp", "done", "do", "complete", "del", "rm", "list", "ls", "listpri",
+    "lsp", "listcon", "lsc", "gcal", "site",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,23 +106,25 @@ pub fn run(argv: &[String]) -> Result<Option<i32>> {
         }
     };
 
-    // todo.sh-style path resolution via $TODO_FILE / $TODO_DIR / $DONE_FILE.
+    // todo.sh-style path resolution via $TODO_FILE / $TODO_DIR.
     let path_arg = pos.path.map(|i| argv[i].clone());
     let path = crate::cli::resolve_path(path_arg).context("resolving todo file")?;
-    let done = crate::cli::done_path(&path);
     let body = match std::fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let mut store = Store::open_sync_with_done(path, done, body, today);
+    let mut store = Store::open_sync(path, body, today);
 
     let json = args.json;
     let force = args.force;
     let pos = &args.free;
     let code = match cmd.as_str() {
         "add" | "a" => cmd_add(&mut store, pos, json),
+        "subtask" => cmd_subtask(&mut store, pos, json),
+        "indent" => cmd_hierarchy(&mut store, pos, json, HierarchyOp::Indent),
+        "outdent" => cmd_hierarchy(&mut store, pos, json, HierarchyOp::Outdent),
         "append" | "app" => cmd_text_op(&mut store, pos, json, TextOp::Append),
         "prepend" | "prep" => cmd_text_op(&mut store, pos, json, TextOp::Prepend),
         "replace" => cmd_text_op(&mut store, pos, json, TextOp::Replace),
@@ -157,15 +132,11 @@ pub fn run(argv: &[String]) -> Result<Option<i32>> {
         "depri" | "dp" => cmd_depri(&mut store, pos, json),
         "done" | "do" | "complete" => cmd_done(&mut store, pos, json),
         "del" | "rm" => cmd_del(&mut store, pos, json, force),
-        "archive" => cmd_archive(&mut store, json),
         "list" | "ls" => cmd_list(&store, pos, json),
-        "listall" | "lsa" => cmd_listall(&store, pos, json),
         "listpri" | "lsp" => cmd_listpri(&store, pos, json),
-        "listproj" | "lsprj" => cmd_listtags(&store, json, TagKind::Project),
-        "listcon" | "lsc" => cmd_listtags(&store, json, TagKind::Context),
+        "listcon" | "lsc" => cmd_list_contexts(&store, json),
         "gcal" => cmd_gcal(&store, pos, json),
         "site" => cmd_site(&store, pos, json),
-        "projects-ai" => cmd_projects_ai(&mut store, pos, json),
         other => {
             eprintln!("tuxedo: unknown command: {other}");
             2
@@ -229,6 +200,16 @@ fn store_error(json: bool, action: &str, e: impl std::fmt::Display) -> i32 {
         eprintln!("tuxedo: {e}");
     }
     1
+}
+
+/// Human-facing CLI output restores structural tabs while omitting internal
+/// bookkeeping metadata from the task text.
+fn task_line(task: &Task) -> String {
+    format!("{}{}", "\t".repeat(task.depth), task.editable_raw())
+}
+
+fn print_task(n: usize, task: &Task) {
+    println!("{n} {}", task_line(task));
 }
 
 fn cmd_gcal(store: &Store, pos: &[String], json: bool) -> i32 {
@@ -406,14 +387,11 @@ fn cmd_add(store: &mut Store, pos: &[String], json: bool) -> i32 {
     }
     match store.add_line(&text) {
         AddOutcome::Added { abs } => {
-            if let Err(error) = auto_project_added_task(store, abs) {
-                eprintln!("tuxedo: {error}");
-            }
             let n = abs + 1;
             if json {
                 json_task("add", n, &store.tasks()[abs]);
             } else {
-                println!("{n} {}", store.tasks()[abs].raw);
+                print_task(n, &store.tasks()[abs]);
                 println!("{}: {n} added.", file_prefix(store));
             }
             0
@@ -424,278 +402,73 @@ fn cmd_add(store: &mut Store, pos: &[String], json: bool) -> i32 {
     }
 }
 
-fn auto_project_added_task(store: &mut Store, abs: usize) -> Result<Option<String>, String> {
-    let settings = crate::ai_project::Settings::from_config(&crate::config::Config::load());
-    if !settings.enabled {
-        return Ok(None);
+fn cmd_subtask(store: &mut Store, pos: &[String], json: bool) -> i32 {
+    if pos.len() < 2 {
+        return usage("subtask N TEXT...");
     }
-    let Some(task) = store.tasks().get(abs) else {
-        return Ok(None);
+    let parent = match parse_index(&pos[0], store.tasks().len()) {
+        Ok(i) => i,
+        Err(e) => return err(e),
     };
-    if !task.projects.is_empty() {
-        return Ok(None);
-    }
-    let task_body = crate::ai_project::classification_text(task);
-    if task_body.trim().is_empty() {
-        return Ok(None);
-    }
-    let existing_projects =
-        crate::ai_project::project_names_for_file(store.tasks(), store.file_path());
-    let Some(project) = crate::ai_project::classify(&settings, &task_body, &existing_projects)?
-    else {
-        return Ok(None);
-    };
-    match store.add_project(abs, &project) {
-        TagOutcome::Added { .. } | TagOutcome::Unchanged => Ok(Some(project)),
-        TagOutcome::InvalidName => Err(format!("AI project invalid: +{project}")),
-        TagOutcome::Aborted(_) => Err("AI project skipped: file changed on disk".to_string()),
-        TagOutcome::Error(error) => Err(format!("AI project write failed: {error}")),
-        TagOutcome::Removed { .. } | TagOutcome::OutOfRange => Ok(None),
-    }
-}
-
-fn cmd_projects_ai(store: &mut Store, pos: &[String], json: bool) -> i32 {
-    let (operation, context_path) = match pos {
-        [operation] if operation == "plan" || operation == "apply" => (operation.as_str(), None),
-        [operation] if operation == "refresh" => (operation.as_str(), None),
-        [operation, path] if operation == "refresh" => (operation.as_str(), Some(path.as_str())),
-        _ => return usage("projects-ai <plan|apply|refresh> [CONTEXT.json]"),
-    };
-    let settings = crate::ai_project::Settings::from_config(&crate::config::Config::load());
-    if !settings.enabled {
-        return err("AI projects disabled; set ai_project = true in the tuxedo config");
-    }
-    if operation == "refresh" {
-        return refresh_ai_portfolio(store, &settings, context_path, json);
-    }
-    let tasks = store
-        .tasks()
-        .iter()
-        .enumerate()
-        .filter(|(_, task)| !task.done && task.projects.is_empty())
-        .filter_map(|(id, task)| {
-            let body = crate::ai_project::classification_text(task);
-            (!body.trim().is_empty()).then_some(crate::ai_project::TaskInput { id, body })
-        })
-        .collect::<Vec<_>>();
-    if tasks.is_empty() {
-        if json {
-            println!("{{\"command\":\"projects-ai\",\"assignments\":[]}}");
-        } else {
-            println!("All live tasks already have projects.");
-        }
-        return 0;
-    }
-    let existing_projects =
-        crate::ai_project::project_names_for_file(store.tasks(), store.file_path());
-    let plan = match crate::ai_project::plan_existing(&settings, &tasks, &existing_projects) {
-        Ok(plan) => plan,
-        Err(error) => return err(format!("AI project organizer failed: {error}")),
-    };
-    if operation == "plan" {
-        print_ai_project_plan(store, &plan, json);
-        return 0;
-    }
-    let assignments = plan
-        .iter()
-        .filter_map(|assignment| {
-            assignment
-                .project
-                .as_ref()
-                .map(|project| (assignment.id, project.clone()))
-        })
-        .collect::<Vec<_>>();
-    if assignments.is_empty() {
-        if json {
-            print_ai_project_plan(store, &plan, true);
-        } else {
-            println!("AI project plan made no changes.");
-        }
-        return 0;
-    }
-    let backup = match backup_before_ai_apply(store) {
-        Ok(path) => path,
-        Err(error) => return err(format!("creating AI project backup: {error}")),
-    };
-    match store.add_projects_bulk(&assignments) {
-        ProjectBatchOutcome::Applied { count } => {
+    let text = pos[1..].join(" ");
+    match store.add_subtask(parent, &text) {
+        AddOutcome::Added { abs } => {
+            let n = abs + 1;
             if json {
-                print_ai_project_plan(store, &plan, true);
-                eprintln!("tuxedo: backup: {}", backup.display());
+                json_task("subtask", n, &store.tasks()[abs]);
             } else {
-                println!("Applied AI projects to {count} tasks.");
-                println!("Backup: {}", backup.display());
+                print_task(n, &store.tasks()[abs]);
+                println!("{}: {n} added below {}.", file_prefix(store), parent + 1);
             }
             0
         }
-        ProjectBatchOutcome::Nothing => {
-            if !json {
-                println!("AI project plan made no changes.");
+        AddOutcome::Empty => usage("subtask N TEXT..."),
+        AddOutcome::Aborted(_) => err("file changed on disk; nothing added"),
+        AddOutcome::Error(e) => store_error(json, "subtask", e),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HierarchyOp {
+    Indent,
+    Outdent,
+}
+
+fn cmd_hierarchy(store: &mut Store, pos: &[String], json: bool, op: HierarchyOp) -> i32 {
+    let name = match op {
+        HierarchyOp::Indent => "indent",
+        HierarchyOp::Outdent => "outdent",
+    };
+    if pos.len() != 1 {
+        return usage(format!("{name} N"));
+    }
+    let original = match parse_index(&pos[0], store.tasks().len()) {
+        Ok(i) => i,
+        Err(e) => return err(e),
+    };
+    let outcome = match op {
+        HierarchyOp::Indent => store.indent_subtree(original),
+        HierarchyOp::Outdent => store.outdent_subtree(original),
+    };
+    match outcome {
+        HierarchyOutcome::Changed { abs, depth } => {
+            let n = abs + 1;
+            if json {
+                json_task(name, n, &store.tasks()[abs]);
+            } else {
+                print_task(n, &store.tasks()[abs]);
+                println!("{}: {n} {name}ed to depth {depth}.", file_prefix(store));
             }
             0
         }
-        ProjectBatchOutcome::Aborted(_) => err("file changed on disk; no AI projects applied"),
-        ProjectBatchOutcome::Error(error) => err(format!("applying AI projects: {error}")),
-    }
-}
-
-fn refresh_ai_portfolio(
-    store: &Store,
-    settings: &crate::ai_project::Settings,
-    context_path: Option<&str>,
-    json: bool,
-) -> i32 {
-    let bundle = match context_path {
-        Some(path) => {
-            let body = match std::fs::read_to_string(path) {
-                Ok(body) => body,
-                Err(error) => return err(format!("reading AI context bundle {path}: {error}")),
-            };
-            match serde_json::from_str::<crate::ai_project::ContextBundle>(&body) {
-                Ok(bundle) => bundle,
-                Err(error) => return err(format!("invalid AI context bundle {path}: {error}")),
-            }
+        HierarchyOutcome::Unchanged => {
+            store_error(json, name, format!("task {} cannot {name}", original + 1))
         }
-        None => crate::ai_project::ContextBundle::default(),
-    };
-    let todo_path = store.file_path();
-    let catalog_path = crate::project_plan::path_for(todo_path);
-    let catalog =
-        match crate::project_plan::ProjectCatalog::load_or_default(todo_path, store.tasks()) {
-            Ok(catalog) => catalog,
-            Err(error) => return err(error),
-        };
-    if !catalog_path.exists()
-        && let Err(error) = catalog.save(todo_path)
-    {
-        return err(format!("initializing project catalog: {error}"));
-    }
-    let proposal = match crate::ai_project::propose_portfolio(
-        settings,
-        &catalog,
-        store.tasks(),
-        store.today(),
-        &bundle.sources,
-    ) {
-        Ok(proposal) => proposal,
-        Err(error) => return err(format!("AI portfolio refresh failed: {error}")),
-    };
-
-    let mut preview = catalog.clone();
-    let preview_report =
-        match crate::ai_project::stage_portfolio(&mut preview, &proposal, &bundle.sources) {
-            Ok(report) => report,
-            Err(error) => return err(format!("invalid AI portfolio proposal: {error}")),
-        };
-    if !preview_report.changed() {
-        if json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "command": "projects-ai refresh",
-                    "revision": catalog.revision,
-                    "report": portfolio_report_json(preview_report),
-                    "projects": proposal.projects,
-                })
-            );
-        } else {
-            println!("Terra found no new project or timeline suggestions.");
+        HierarchyOutcome::OutOfRange => err(format!("no task {}", original + 1)),
+        HierarchyOutcome::Aborted(_) => {
+            store_error(json, name, "file changed on disk; nothing changed")
         }
-        return 0;
-    }
-
-    let expected_revision = catalog.revision;
-    let mut committed_report = crate::ai_project::PortfolioStageReport::default();
-    let updated =
-        crate::project_plan::ProjectCatalog::update_file(todo_path, expected_revision, |current| {
-            committed_report =
-                crate::ai_project::stage_portfolio(current, &proposal, &bundle.sources)
-                    .map_err(crate::project_plan::ProjectPlanError::Validation)?;
-            Ok(())
-        });
-    let catalog = match updated {
-        Ok(catalog) => catalog,
-        Err(error) => return err(format!("staging AI portfolio suggestions: {error}")),
-    };
-    if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "command": "projects-ai refresh",
-                "revision": catalog.revision,
-                "report": portfolio_report_json(committed_report),
-                "projects": proposal.projects,
-            })
-        );
-    } else {
-        println!(
-            "Staged {} project and {} timeline suggestions for review.",
-            committed_report.suggested_projects, committed_report.suggested_nodes
-        );
-        if committed_report.skipped_duplicates > 0 {
-            println!(
-                "Skipped {} existing or dismissed suggestions.",
-                committed_report.skipped_duplicates
-            );
-        }
-        println!("Catalog: {}", catalog_path.display());
-    }
-    0
-}
-
-fn portfolio_report_json(report: crate::ai_project::PortfolioStageReport) -> serde_json::Value {
-    serde_json::json!({
-        "suggested_projects": report.suggested_projects,
-        "suggested_nodes": report.suggested_nodes,
-        "added_lanes": report.added_lanes,
-        "added_evidence": report.added_evidence,
-        "updated_briefs": report.updated_briefs,
-        "skipped_duplicates": report.skipped_duplicates,
-    })
-}
-
-fn backup_before_ai_apply(store: &Store) -> std::io::Result<std::path::PathBuf> {
-    let source = store.file_path();
-    let filename = source
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "todo.txt".to_string());
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let backup = source.with_file_name(format!("{filename}.ai-backup-{stamp}"));
-    std::fs::copy(source, &backup)?;
-    Ok(backup)
-}
-
-fn print_ai_project_plan(store: &Store, plan: &[crate::ai_project::Assignment], json_output: bool) {
-    if json_output {
-        let assignments = plan
-            .iter()
-            .map(|assignment| {
-                serde_json::json!({
-                    "task": assignment.id + 1,
-                    "project": assignment.project,
-                    "raw": store.tasks().get(assignment.id).map(|task| &task.raw),
-                })
-            })
-            .collect::<Vec<_>>();
-        println!(
-            "{}",
-            serde_json::json!({"command": "projects-ai", "assignments": assignments})
-        );
-        return;
-    }
-    for assignment in plan {
-        let project = assignment
-            .project
-            .as_deref()
-            .map(|project| format!("+{project}"))
-            .unwrap_or_else(|| "(unassigned)".to_string());
-        let body = store
-            .tasks()
-            .get(assignment.id)
-            .map(|task| crate::todo::body_only(&task.raw))
-            .unwrap_or_default();
-        println!("{}  {:<22} {}", assignment.id + 1, project, body);
+        HierarchyOutcome::Error(e) => store_error(json, name, e),
     }
 }
 
@@ -721,7 +494,7 @@ fn cmd_text_op(store: &mut Store, pos: &[String], json: bool, op: TextOp) -> i32
     };
     let text = pos[1..].join(" ");
     // Capture the pre-edit line so `replace` can echo it like todo.sh.
-    let old_raw = store.tasks()[abs].raw.clone();
+    let old_task = store.tasks()[abs].clone();
     let outcome = match op {
         TextOp::Append => store.append_at(abs, &text),
         TextOp::Prepend => store.prepend_at(abs, &text),
@@ -735,12 +508,12 @@ fn cmd_text_op(store: &mut Store, pos: &[String], json: bool, op: TextOp) -> i32
                 json_task(name, n, t);
             } else if matches!(op, TextOp::Replace) {
                 // todo.sh: old line, "Replaced task with:", new line.
-                println!("{n} {old_raw}");
+                print_task(n, &old_task);
                 println!("TODO: Replaced task with:");
-                println!("{n} {}", t.raw);
+                print_task(n, t);
             } else {
                 // append/prepend: just the updated, renumbered line.
-                println!("{n} {}", t.raw);
+                print_task(n, t);
             }
             0
         }
@@ -778,7 +551,7 @@ fn cmd_pri(store: &mut Store, pos: &[String], json: bool) -> i32 {
             if json {
                 json_task("pri", n, t);
             } else {
-                println!("{n} {}", t.raw);
+                print_task(n, t);
                 let new = priority.unwrap_or(c);
                 match old {
                     Some(o) if o != new => {
@@ -817,7 +590,7 @@ fn cmd_depri(store: &mut Store, pos: &[String], json: bool) -> i32 {
                 if json {
                     json_task("depri", n, t);
                 } else {
-                    println!("{n} {}", t.raw);
+                    print_task(n, t);
                     println!("{prefix}: {n} deprioritized.");
                 }
             }
@@ -883,12 +656,12 @@ fn cmd_done(store: &mut Store, pos: &[String], json: bool) -> i32 {
     } else {
         for (n, t, next) in &completed {
             // todo.sh format for the completion itself.
-            println!("{n} {}", t.raw);
+            print_task(*n, t);
             println!("{prefix}: {n} marked as done.");
             // Recurrence is a tuxedo feature todo.sh lacks; surface the spawned
             // next instance as a freshly-added task in the same idiom.
             if let Some((nn, nt)) = next {
-                println!("{nn} {}", nt.raw);
+                print_task(*nn, nt);
                 println!("{prefix}: {nn} added.");
             }
         }
@@ -925,7 +698,7 @@ fn cmd_del(store: &mut Store, pos: &[String], json: bool, force: bool) -> i32 {
             Err(e) => return err(e),
         };
         let term = pos[1..].join(" ");
-        let old_raw = store.tasks()[abs].raw.clone();
+        let old_task = store.tasks()[abs].clone();
         return match store.remove_term_at(abs, &term) {
             EditOutcome::Saved { abs } => {
                 let n = abs + 1;
@@ -933,9 +706,9 @@ fn cmd_del(store: &mut Store, pos: &[String], json: bool, force: bool) -> i32 {
                     json_task("del", n, &store.tasks()[abs]);
                 } else {
                     // todo.sh: old line, "Removed '..' from task.", new line.
-                    println!("{n} {old_raw}");
+                    print_task(n, &old_task);
                     println!("{prefix}: Removed '{term}' from task.");
-                    println!("{n} {}", store.tasks()[abs].raw);
+                    print_task(n, &store.tasks()[abs]);
                 }
                 0
             }
@@ -965,7 +738,7 @@ fn cmd_del(store: &mut Store, pos: &[String], json: bool, force: bool) -> i32 {
     for abs in indices {
         let task = store.tasks()[abs].clone();
         // todo.sh prompts before each deletion unless `-f`/`--force`.
-        if !force && !confirm(&format!("Delete '{}'? (y/n) ", task.raw)) {
+        if !force && !confirm(&format!("Delete '{}'? (y/n) ", task.editable_raw())) {
             println!("TODO: No tasks were deleted.");
             continue;
         }
@@ -985,60 +758,21 @@ fn cmd_del(store: &mut Store, pos: &[String], json: bool, force: bool) -> i32 {
         );
     } else {
         for (n, t) in &removed {
-            println!("{n} {}", t.raw);
+            print_task(*n, t);
             println!("{prefix}: {n} deleted.");
         }
     }
     code
 }
 
-fn cmd_archive(store: &mut Store, json: bool) -> i32 {
-    let path = store.file_path().display().to_string();
-    // Capture the completed lines before they move, so we can echo them like
-    // todo.sh (which greps `^x ` from the file in verbose mode).
-    let moved: Vec<String> = store
-        .tasks()
-        .iter()
-        .filter(|t| t.done)
-        .map(|t| t.raw.clone())
-        .collect();
-    match store.archive_completed() {
-        ArchiveOutcome::Archived { count } => {
-            if json {
-                println!("{{\"ok\":true,\"action\":\"archive\",\"count\":{count}}}");
-            } else {
-                for line in &moved {
-                    println!("{line}");
-                }
-                println!("TODO: {path} archived.");
-            }
-            0
-        }
-        ArchiveOutcome::Nothing => {
-            if json {
-                println!("{{\"ok\":true,\"action\":\"archive\",\"count\":0}}");
-            } else {
-                // todo.sh prints this unconditionally; nothing moved is just
-                // an empty grep.
-                println!("TODO: {path} archived.");
-            }
-            0
-        }
-        ArchiveOutcome::Aborted(_) => err("file changed on disk; nothing archived"),
-        ArchiveOutcome::Error(e) => store_error(json, "archive", e),
-    }
-}
-
 // ----- listing commands --------------------------------------------------
 
-/// Build a [`Filter`] from `list` TERM tokens: `+proj`, `@ctx`, else text.
+/// Build a [`Filter`] from `list` TERM tokens: `@ctx`, else text.
 fn filter_from_terms(terms: &[String]) -> Filter {
     let mut f = Filter::default();
     let mut needle = String::new();
     for t in terms {
-        if let Some(p) = t.strip_prefix('+').filter(|s| !s.is_empty()) {
-            f.project = Some(p.to_string());
-        } else if let Some(c) = t.strip_prefix('@').filter(|s| !s.is_empty()) {
+        if let Some(c) = t.strip_prefix('@').filter(|s| !s.is_empty()) {
             f.context = Some(c.to_string());
         } else {
             if !needle.is_empty() {
@@ -1051,22 +785,70 @@ fn filter_from_terms(terms: &[String]) -> Filter {
     f
 }
 
-/// Indices into `tasks` matching `filter` (with an optional extra predicate),
-/// ordered like todo.sh's default: a case-insensitive sort of the full task
-/// line (`sort -f -k2 -b`), ties broken by file position.
+/// Indices into `tasks` matching `filter` (with an optional extra predicate).
+///
+/// A matching descendant brings its ancestor chain along for orientation.
+/// Root trees are sorted case-insensitively, while every visible row inside a
+/// tree stays in file order. This keeps indentation meaningful instead of
+/// scattering children across an alphabetical flat list.
 fn matching_indices(tasks: &[Task], filter: &Filter, extra: impl Fn(&Task) -> bool) -> Vec<usize> {
     let needle = (!filter.search.is_empty()).then_some(filter.search.as_str());
-    let mut idxs: Vec<usize> = (0..tasks.len())
-        .filter(|&i| corefilter::passes_user_filter(&tasks[i], filter, needle) && extra(&tasks[i]))
-        .collect();
-    idxs.sort_by(|&a, &b| {
-        tasks[a]
-            .raw
+    let mut visible = vec![false; tasks.len()];
+    for i in 0..tasks.len() {
+        if !corefilter::passes_user_filter(&tasks[i], filter, needle) || !extra(&tasks[i]) {
+            continue;
+        }
+        visible[i] = true;
+
+        // Walk to the nearest shallower task repeatedly. This also behaves
+        // sensibly for hand-edited files that skip an indentation level.
+        let mut depth = tasks[i].depth;
+        for ancestor in (0..i).rev() {
+            if tasks[ancestor].depth < depth {
+                visible[ancestor] = true;
+                depth = tasks[ancestor].depth;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut trees: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (i, is_visible) in visible.iter().copied().enumerate() {
+        if !is_visible {
+            continue;
+        }
+        let root = root_ancestor(tasks, i);
+        if let Some((_, rows)) = trees.iter_mut().find(|(candidate, _)| *candidate == root) {
+            rows.push(i);
+        } else {
+            trees.push((root, vec![i]));
+        }
+    }
+    trees.sort_by(|(a, _), (b, _)| {
+        tasks[*a]
+            .editable_raw()
             .to_lowercase()
-            .cmp(&tasks[b].raw.to_lowercase())
-            .then(a.cmp(&b))
+            .cmp(&tasks[*b].editable_raw().to_lowercase())
+            .then(a.cmp(b))
     });
-    idxs
+    trees.into_iter().flat_map(|(_, rows)| rows).collect()
+}
+
+fn root_ancestor(tasks: &[Task], i: usize) -> usize {
+    let mut root = i;
+    let mut depth = tasks[i].depth;
+    for ancestor in (0..i).rev() {
+        if tasks[ancestor].depth < depth {
+            root = ancestor;
+            depth = tasks[ancestor].depth;
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+    root
 }
 
 /// Width to which todo.sh pads task numbers: the digit count of the file's
@@ -1079,7 +861,7 @@ fn num_width(total: usize) -> usize {
 /// space, raw line). `width` is shared so columns line up.
 fn print_rows(tasks: &[Task], idxs: &[usize], width: usize) {
     for &i in idxs {
-        println!("{:>width$} {}", i + 1, tasks[i].raw);
+        println!("{:>width$} {}", i + 1, task_line(&tasks[i]));
     }
 }
 
@@ -1098,46 +880,6 @@ fn cmd_list(store: &Store, pos: &[String], json: bool) -> i32 {
             file_prefix(store),
             idxs.len(),
             tasks.len()
-        );
-    }
-    0
-}
-
-fn cmd_listall(store: &Store, pos: &[String], json: bool) -> i32 {
-    let filter = filter_from_terms(pos);
-    let tasks = store.tasks();
-    let live = matching_indices(tasks, &filter, |_| true);
-    let archived_tasks = store.archive().tasks();
-    let done = matching_indices(archived_tasks, &filter, |_| true);
-    if json {
-        let live_refs: Vec<(usize, &Task)> = live.iter().map(|&i| (i + 1, &tasks[i])).collect();
-        let done_refs: Vec<(usize, &Task)> =
-            done.iter().map(|&i| (i + 1, &archived_tasks[i])).collect();
-        println!(
-            "{{\"ok\":true,\"action\":\"listall\",\"todo\":{},\"done\":{}}}",
-            json::task_array(&live_refs),
-            json::task_array(&done_refs)
-        );
-    } else {
-        let width = num_width(tasks.len().max(archived_tasks.len()));
-        print_rows(tasks, &live, width);
-        print_rows(archived_tasks, &done, width);
-        println!("--");
-        println!(
-            "{}: {} of {} tasks shown",
-            file_prefix(store),
-            live.len(),
-            tasks.len()
-        );
-        println!(
-            "DONE: {} of {} tasks shown",
-            done.len(),
-            archived_tasks.len()
-        );
-        println!(
-            "total: {} of {} tasks shown",
-            live.len() + done.len(),
-            tasks.len() + archived_tasks.len()
         );
     }
     0
@@ -1177,40 +919,25 @@ fn cmd_listpri(store: &Store, pos: &[String], json: bool) -> i32 {
     0
 }
 
-enum TagKind {
-    Project,
-    Context,
-}
-
-fn cmd_listtags(store: &Store, json: bool, kind: TagKind) -> i32 {
-    // todo.sh `listproj`/`listcon` greps the whole todo.txt (completed lines
-    // included) and `sort -u`s the results — alphabetical and unique. This
-    // differs from the TUI sidebar, which orders by count and excludes done
-    // tasks (`core::filter::unique_values`).
+fn cmd_list_contexts(store: &Store, json: bool) -> i32 {
+    // Include completed lines and sort unique context names alphabetically,
+    // matching the traditional todo.txt CLI behavior.
     use std::collections::BTreeSet;
-    let (sigil, action) = match kind {
-        TagKind::Project => ('+', "listproj"),
-        TagKind::Context => ('@', "listcon"),
-    };
     let mut set: BTreeSet<&str> = BTreeSet::new();
     for t in store.tasks() {
-        let src = match kind {
-            TagKind::Project => &t.projects,
-            TagKind::Context => &t.contexts,
-        };
-        for v in src {
+        for v in &t.contexts {
             set.insert(v.as_str());
         }
     }
     let names: Vec<String> = set.into_iter().map(|s| s.to_string()).collect();
     if json {
         println!(
-            "{{\"ok\":true,\"action\":\"{action}\",\"tags\":{}}}",
+            "{{\"ok\":true,\"action\":\"listcon\",\"tags\":{}}}",
             json::string_array(&names)
         );
     } else {
         for n in &names {
-            println!("{sigil}{n}");
+            println!("@{n}");
         }
     }
     0
@@ -1293,10 +1020,95 @@ mod tests {
     }
 
     #[test]
-    fn filter_from_terms_splits_sigils_and_text() {
-        let f = filter_from_terms(&argv(&["+work", "@home", "pay", "rent"]));
-        assert_eq!(f.project.as_deref(), Some("work"));
+    fn filter_from_terms_splits_context_and_text() {
+        let f = filter_from_terms(&argv(&["@home", "pay", "rent"]));
         assert_eq!(f.context.as_deref(), Some("home"));
         assert_eq!(f.search, "pay rent");
+    }
+
+    #[test]
+    fn plus_words_are_plain_search_text() {
+        let f = filter_from_terms(&argv(&["+launch"]));
+        assert_eq!(f.context, None);
+        assert_eq!(f.search, "+launch");
+    }
+
+    #[test]
+    fn hierarchy_commands_are_recognized() {
+        for command in ["subtask", "indent", "outdent"] {
+            assert_eq!(
+                find_subcommand(&argv(&[command, "1"])),
+                Some(SubcommandPos { cmd: 0, path: None })
+            );
+        }
+    }
+
+    #[test]
+    fn matching_descendant_includes_ancestors_and_preserves_tree_order() {
+        let tasks = crate::todo::parse_file(
+            "Zoo\n\talpha child\nAlpha\n\tneedle child\n\t\tneedle grandchild\nBeta\n",
+        );
+        let filter = filter_from_terms(&argv(&["needle"]));
+        assert_eq!(matching_indices(&tasks, &filter, |_| true), vec![2, 3, 4]);
+
+        // With no filter, root trees are alphabetic but children remain
+        // directly below their own root in durable file order.
+        assert_eq!(
+            matching_indices(&tasks, &Filter::default(), |_| true),
+            vec![2, 3, 4, 5, 0, 1]
+        );
+    }
+
+    #[test]
+    fn priority_listing_keeps_unprioritized_ancestor() {
+        let tasks = crate::todo::parse_file("Parent\n\t(A) child\nOther\n");
+        assert_eq!(
+            matching_indices(&tasks, &Filter::default(), |task| task.priority.is_some()),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn human_task_line_restores_literal_tabs() {
+        let task = &crate::todo::parse_file("\t\tchild @home\n")[0];
+        assert_eq!(task_line(task), "\t\tchild @home");
+    }
+
+    #[test]
+    fn subtask_command_inserts_after_subtree_and_inherits_context() {
+        let mut store = crate::core::test_support::build_store(
+            "Parent @Paul\n\tExisting child @Paul\nSibling @phone\n",
+        );
+        assert_eq!(
+            cmd_subtask(&mut store, &argv(&["1", "New", "child"]), false),
+            0
+        );
+        assert_eq!(
+            store.tasks()[2].editable_raw(),
+            "2026-05-06 New child @Paul"
+        );
+        assert_eq!(store.tasks()[2].depth, 1);
+        assert_eq!(store.tasks()[3].raw, "Sibling @phone");
+    }
+
+    #[test]
+    fn hierarchy_commands_move_the_whole_subtree() {
+        let mut store =
+            crate::core::test_support::build_store("Parent\nSibling\n\tSibling child\nLast\n");
+        assert_eq!(
+            cmd_hierarchy(&mut store, &argv(&["2"]), false, HierarchyOp::Indent),
+            0
+        );
+        assert_eq!(store.tasks()[1].depth, 1);
+        assert_eq!(store.tasks()[2].depth, 2);
+
+        assert_eq!(
+            cmd_hierarchy(&mut store, &argv(&["2"]), false, HierarchyOp::Outdent),
+            0
+        );
+        assert_eq!(store.tasks()[1].editable_raw(), "Sibling");
+        assert_eq!(store.tasks()[1].depth, 0);
+        assert_eq!(store.tasks()[2].editable_raw(), "Sibling child");
+        assert_eq!(store.tasks()[2].depth, 1);
     }
 }

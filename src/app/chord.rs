@@ -3,7 +3,7 @@ use std::time::Instant;
 use super::types::LEADER_WINDOW;
 
 /// Two-key chord state machine. A "leader" is armed by the first keypress
-/// and consumed by a matching second one (e.g. `gg`, `dd`, `fp`, `fc`).
+/// and consumed by a matching second one (for example, the built-in `dd`).
 /// Replaces the older trio of `record_key` / `arm_leader` / `match_prev`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Chord {
@@ -28,7 +28,7 @@ impl Chord {
     }
 
     /// Same-key chord: if `k` is already armed, consume and return true;
-    /// otherwise arm `k` and return false. Used for `gg`, `dd`.
+    /// otherwise arm `k` and return false. Used for same-key chords such as `dd`.
     pub fn toggle(&mut self, k: char) -> bool {
         if self.consume(k) {
             true

@@ -12,9 +12,8 @@ pub struct PaletteEntry {
     pub action: Action,
 }
 
-/// Every action that's meaningful to invoke from the palette. `ArmF` is
-/// omitted: it only exists as the leader of `fp` / `fc`, both of which appear
-/// here under their full names.
+/// Every action that's meaningful to invoke from the palette. An empty `keys`
+/// label means the action is palette-only unless the user binds it explicitly.
 pub const ENTRIES: &[PaletteEntry] = &[
     PaletteEntry {
         label: "new task",
@@ -22,14 +21,24 @@ pub const ENTRIES: &[PaletteEntry] = &[
         action: Action::BeginAdd,
     },
     PaletteEntry {
-        label: "edit current task (normal mode)",
-        keys: "e",
+        label: "edit current task",
+        keys: "Enter",
         action: Action::BeginEdit,
     },
     PaletteEntry {
-        label: "edit current task (insert mode)",
-        keys: "i",
-        action: Action::BeginEditInsert,
+        label: "new sub-task",
+        keys: "N",
+        action: Action::BeginSubtask,
+    },
+    PaletteEntry {
+        label: "move subtree beneath selected task",
+        keys: "Tab",
+        action: Action::IndentTask,
+    },
+    PaletteEntry {
+        label: "outdent task subtree",
+        keys: "Shift-Tab",
+        action: Action::OutdentTask,
     },
     PaletteEntry {
         label: "toggle complete",
@@ -38,7 +47,7 @@ pub const ENTRIES: &[PaletteEntry] = &[
     },
     PaletteEntry {
         label: "delete task",
-        keys: "dd",
+        keys: "dd / Del",
         action: Action::Delete,
     },
     PaletteEntry {
@@ -47,49 +56,29 @@ pub const ENTRIES: &[PaletteEntry] = &[
         action: Action::CyclePriority,
     },
     PaletteEntry {
-        label: "add project to current task",
-        keys: "+",
-        action: Action::BeginPromptProject,
+        label: "toggle pending",
+        keys: "P",
+        action: Action::TogglePending,
     },
     PaletteEntry {
-        label: "AI organize projectless tasks",
-        keys: "",
-        action: Action::AiOrganizeProjects,
-    },
-    PaletteEntry {
-        label: "AI refresh project portfolio",
-        keys: "",
-        action: Action::AiRefreshPortfolio,
-    },
-    PaletteEntry {
-        label: "open active project dashboard",
-        keys: "Enter",
-        action: Action::OpenProjectDashboard,
+        label: "toggle waiting",
+        keys: "W",
+        action: Action::ToggleWaiting,
     },
     PaletteEntry {
         label: "add or remove context on current task",
-        keys: "c",
+        keys: "",
         action: Action::BeginPromptContext,
     },
     PaletteEntry {
         label: "copy line to clipboard",
-        keys: "yy",
+        keys: "",
         action: Action::CopyLine,
     },
     PaletteEntry {
-        label: "copy body to clipboard",
-        keys: "yb",
+        label: "copy task text to clipboard",
+        keys: "c",
         action: Action::CopyBody,
-    },
-    PaletteEntry {
-        label: "open task note",
-        keys: "o",
-        action: Action::OpenNote,
-    },
-    PaletteEntry {
-        label: "create or open task note",
-        keys: "O",
-        action: Action::CreateOrOpenNote,
     },
     PaletteEntry {
         label: "undo",
@@ -108,22 +97,22 @@ pub const ENTRIES: &[PaletteEntry] = &[
     },
     PaletteEntry {
         label: "jump to first task",
-        keys: "gg",
+        keys: "",
         action: Action::CursorTop,
     },
     PaletteEntry {
         label: "jump to last task",
-        keys: "G",
+        keys: "",
         action: Action::CursorBottom,
     },
     PaletteEntry {
         label: "page down",
-        keys: "Ctrl-d",
+        keys: "",
         action: Action::HalfPageDown,
     },
     PaletteEntry {
         label: "page up",
-        keys: "Ctrl-u",
+        keys: "",
         action: Action::HalfPageUp,
     },
     PaletteEntry {
@@ -132,28 +121,23 @@ pub const ENTRIES: &[PaletteEntry] = &[
         action: Action::BeginSearch,
     },
     PaletteEntry {
-        label: "filter by project",
-        keys: "fp",
-        action: Action::PickProject,
-    },
-    PaletteEntry {
         label: "filter by context",
-        keys: "fc",
+        keys: "",
         action: Action::PickContext,
     },
     PaletteEntry {
         label: "pick saved filter",
-        keys: "ff",
+        keys: "",
         action: Action::PickSavedFilter,
     },
     PaletteEntry {
         label: "save search as filter",
-        keys: "fs",
+        keys: "",
         action: Action::SaveCurrentFilter,
     },
     PaletteEntry {
         label: "cycle sort",
-        keys: "S",
+        keys: "",
         action: Action::CycleSort,
     },
     PaletteEntry {
@@ -162,8 +146,8 @@ pub const ENTRIES: &[PaletteEntry] = &[
         action: Action::CycleWeekStart,
     },
     PaletteEntry {
-        label: "toggle visual / multi-select",
-        keys: "v",
+        label: "multi-select tasks",
+        keys: "",
         action: Action::ToggleVisual,
     },
     PaletteEntry {
@@ -172,28 +156,13 @@ pub const ENTRIES: &[PaletteEntry] = &[
         action: Action::ToggleSelected,
     },
     PaletteEntry {
-        label: "list view",
-        keys: "l",
-        action: Action::GoList,
-    },
-    PaletteEntry {
-        label: "toggle archive view",
-        keys: "a",
-        action: Action::ToggleArchiveView,
-    },
-    PaletteEntry {
-        label: "archive completed tasks",
-        keys: "A",
-        action: Action::ArchiveCompleted,
-    },
-    PaletteEntry {
-        label: "show done due today",
-        keys: "H",
+        label: "show recent completed tasks",
+        keys: "",
         action: Action::ToggleShowDone,
     },
     PaletteEntry {
         label: "show future in list",
-        keys: "F",
+        keys: "",
         action: Action::ToggleShowFuture,
     },
     PaletteEntry {
@@ -208,7 +177,7 @@ pub const ENTRIES: &[PaletteEntry] = &[
     },
     PaletteEntry {
         label: "pick theme",
-        keys: "T",
+        keys: "",
         action: Action::OpenThemePicker,
     },
     PaletteEntry {
@@ -218,12 +187,12 @@ pub const ENTRIES: &[PaletteEntry] = &[
     },
     PaletteEntry {
         label: "cycle density",
-        keys: "D",
+        keys: "",
         action: Action::CycleDensity,
     },
     PaletteEntry {
         label: "toggle line numbers",
-        keys: "L",
+        keys: "",
         action: Action::ToggleLineNum,
     },
     PaletteEntry {
@@ -238,28 +207,23 @@ pub const ENTRIES: &[PaletteEntry] = &[
     },
     PaletteEntry {
         label: "open command palette",
-        keys: ": / Ctrl-P",
+        keys: ":",
         action: Action::OpenCommandPalette,
     },
     PaletteEntry {
-        label: "show capture QR",
+        label: "open browser task workspace",
         keys: "s",
         action: Action::OpenShare,
     },
     PaletteEntry {
         label: "sync Google Calendar",
-        keys: "C",
+        keys: "",
         action: Action::SyncCalendar,
     },
     PaletteEntry {
         label: "sync tasks website",
         keys: "V",
         action: Action::SyncTasksSite,
-    },
-    PaletteEntry {
-        label: "toggle mouse capture",
-        keys: "\\",
-        action: Action::ToggleMouseCapture,
     },
     PaletteEntry {
         label: "escape / clear",
@@ -380,8 +344,7 @@ pub struct PaletteHit {
 /// declaration order. Non-empty needle returns only entries whose label
 /// contains the needle as a case-insensitive subsequence, ranked by:
 ///   1. where the first match sits — byte 0 beats a word-boundary match beats
-///      a mid-word match. ("arch" → "archive…" before "toggle archive…"
-///      before "search tasks".)
+///      a mid-word match.
 ///   2. tightness of the run (smaller span first).
 ///   3. declaration order, via the stable sort.
 pub fn filtered(needle: &str) -> Vec<PaletteHit> {
@@ -458,12 +421,12 @@ mod tests {
 
     #[test]
     fn matches_subsequence_in_label() {
-        let hits = filtered("arch");
+        let hits = filtered("filter");
         assert!(!hits.is_empty());
-        // Every hit must contain 'a','r','c','h' (case-insensitive) in order.
+        // Every hit must contain the needle (case-insensitive) in order.
         for h in &hits {
             let label = ENTRIES[h.entry_idx].label.to_lowercase();
-            let mut needle = "arch".chars();
+            let mut needle = "filter".chars();
             let mut cur = needle.next();
             for ch in label.chars() {
                 if Some(ch) == cur {
@@ -472,7 +435,7 @@ mod tests {
             }
             assert!(
                 cur.is_none(),
-                "label {:?} should match 'arch'",
+                "label {:?} should match 'filter'",
                 ENTRIES[h.entry_idx].label
             );
         }
@@ -485,30 +448,9 @@ mod tests {
 
     #[test]
     fn start_of_label_ranks_above_mid_label() {
-        // "arch" appears at byte 0 of "archive completed tasks", after a
-        // space in "toggle archive view", and mid-word in "search tasks".
-        // Start-of-label must win.
-        let hits = filtered("arch");
+        let hits = filtered("filter");
         let labels: Vec<&str> = hits.iter().map(|h| ENTRIES[h.entry_idx].label).collect();
-        assert_eq!(labels.first().copied(), Some("archive completed tasks"));
-    }
-
-    #[test]
-    fn word_boundary_ranks_above_mid_word() {
-        let hits = filtered("arch");
-        let labels: Vec<&str> = hits.iter().map(|h| ENTRIES[h.entry_idx].label).collect();
-        let toggle = labels
-            .iter()
-            .position(|&l| l == "toggle archive view")
-            .expect("toggle archive view in results");
-        let search = labels
-            .iter()
-            .position(|&l| l == "search tasks")
-            .expect("search tasks in results");
-        assert!(
-            toggle < search,
-            "word-boundary match (toggle archive view) should rank above mid-word match (search tasks)"
-        );
+        assert_eq!(labels.first().copied(), Some("filter by context"));
     }
 
     #[test]
@@ -528,8 +470,8 @@ mod tests {
 
     #[test]
     fn case_insensitive_match() {
-        let upper = filtered("ARCH");
-        let lower = filtered("arch");
+        let upper = filtered("FILTER");
+        let lower = filtered("filter");
         assert_eq!(upper.len(), lower.len());
         let upper_ids: Vec<usize> = upper.iter().map(|h| h.entry_idx).collect();
         let lower_ids: Vec<usize> = lower.iter().map(|h| h.entry_idx).collect();
@@ -538,9 +480,7 @@ mod tests {
 
     #[test]
     fn entries_cover_every_meaningful_action() {
-        // `ArmF` is intentionally omitted (it's only a chord leader, not a
-        // user-facing action). Every other Action variant must be reachable
-        // from the palette.
+        // Every user-facing Action variant must be reachable from the palette.
         let actions: Vec<Action> = ENTRIES.iter().map(|e| e.action).collect();
         let required = [
             Action::Quit,
@@ -551,11 +491,15 @@ mod tests {
             Action::HalfPageDown,
             Action::HalfPageUp,
             Action::BeginAdd,
+            Action::BeginSubtask,
             Action::BeginEdit,
-            Action::BeginEditInsert,
+            Action::IndentTask,
+            Action::OutdentTask,
             Action::ToggleComplete,
             Action::Delete,
             Action::CyclePriority,
+            Action::TogglePending,
+            Action::ToggleWaiting,
             Action::BeginSearch,
             Action::OpenHelp,
             Action::OpenSettings,
@@ -563,19 +507,11 @@ mod tests {
             Action::Undo,
             Action::ToggleVisual,
             Action::ToggleSelected,
-            Action::GoList,
-            Action::ToggleArchiveView,
-            Action::ArchiveCompleted,
-            Action::PickProject,
             Action::PickContext,
             Action::PickSavedFilter,
             Action::SaveCurrentFilter,
             Action::CycleSort,
             Action::CycleWeekStart,
-            Action::AiOrganizeProjects,
-            Action::AiRefreshPortfolio,
-            Action::OpenProjectDashboard,
-            Action::BeginPromptProject,
             Action::BeginPromptContext,
             Action::ToggleLeftPane,
             Action::ToggleRightPane,
@@ -586,14 +522,11 @@ mod tests {
             Action::ToggleShowFuture,
             Action::CopyLine,
             Action::CopyBody,
-            Action::OpenNote,
-            Action::CreateOrOpenNote,
             Action::EscapeStack,
             Action::OpenShare,
             Action::OpenThemePicker,
             Action::SyncCalendar,
             Action::SyncTasksSite,
-            Action::ToggleMouseCapture,
             Action::Reschedule,
         ];
         for a in required {

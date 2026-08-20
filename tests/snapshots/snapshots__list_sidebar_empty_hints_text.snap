@@ -4,17 +4,17 @@ expression: buffer_to_text(&buf)
 ---
  FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  3 task DETAIL                           
                                                                                                     
- PROJECTS                  (1)  PRIORITY A  ────────────────────── priority  (A)                    
-   tag with +project        1 ▸ (A) Buy milk                       created   —                      
-                           (1)  PRIORITY B  ────────────────────── projects                         
- COMBOS                     2   (B) Call mom                       contexts                         
-   Paul+Personal     0     (1)  NO PRIORITY  ─────────────────────                                  
-   Employees         0      3       Write up notes                 RAW                              
-   C-Suite           0                                                                              
-   No Context        3                                             (A) Buy milk                     
+ COMBOS                    (1)  PRIORITY A  ────────────────────── priority  (A)                    
+   Work              3      1   ▸ (A) Buy milk                     created   —                      
+   Paul+Personal     0     (1)  PRIORITY B  ────────────────────── last modified  —                 
+   Employees         0      2     (B) Call mom                     contexts                         
+   C-Suite           0     (1)  NO PRIORITY  ─────────────────────                                  
+   No Context        3      3         Write up notes               RAW                              
                                                                                                     
- CONTEXTS                                                                                           
+ CONTEXTS                                                          (A) Buy milk                     
    tag with @context                                                                                
+                                                                                                    
+                                                                                                    
                                                                                                     
                                                                                                     
                                                                                                     
@@ -33,4 +33,4 @@ expression: buffer_to_text(&buf)
                                                                                                     
                                                                                                     
                                                                                                     
- NORMAL   j/k · n new · r reschedule · x done · / search · ? h3 open · 2026-05-06 · tuxedo 2026.7.1
+ NORMAL   ↑↓ select · Enter edit · c copy · n new · N child · 3 open · 2026-05-06 · tuxedo 2026.7.2

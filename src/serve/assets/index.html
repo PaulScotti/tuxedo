@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta name="theme-color" content="#111318">
+  <meta name="theme-color" content="#0d0e10">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="referrer" content="no-referrer">
@@ -11,170 +11,99 @@
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="apple-touch-icon" href="/icon.svg">
   <link rel="stylesheet" href="/style.css">
-  <title>tuxedo projects</title>
+  <title>tuxedo tasks</title>
 </head>
 <body>
   <main class="shell">
     <header class="topbar">
-      <a class="brand" href="./" aria-label="tuxedo home"><span aria-hidden="true">▶▮◀</span> tuxedo</a>
+      <a class="brand" href="./" aria-label="tuxedo home">
+        <span class="brand-mark" aria-hidden="true">▶▮◀</span>
+        <span>tuxedo</span>
+      </a>
       <div class="topbar-actions">
-        <span class="connection"><i aria-hidden="true"></i> local workspace</span>
-        <button class="icon-button" id="refresh" type="button" aria-label="Refresh">↻</button>
+        <span class="connection" id="connection" role="status" aria-live="polite" aria-label="Tuxedo local connection available"><i aria-hidden="true"></i><span id="connection-text">local</span></span>
+        <button class="icon-button" id="refresh" type="button" aria-label="Refresh tasks" title="Refresh tasks">↻</button>
       </div>
     </header>
 
-    <div id="flash" aria-live="polite"></div>
+    <div class="flash" id="flash" aria-live="polite" aria-atomic="true"></div>
 
     <section class="capture-card" aria-labelledby="capture-heading">
-      <div>
+      <div class="capture-copy">
         <p class="eyebrow">QUICK CAPTURE</p>
         <h1 id="capture-heading">What needs doing?</h1>
+        <p>Add it here, or choose <strong>+</strong> beside a task to nest it.</p>
       </div>
       <form id="capture" autocomplete="off">
-        <textarea id="text" name="text" placeholder="Prepare MedArena evaluator plan next Friday, context Paul" aria-label="New task"></textarea>
-        <div class="capture-actions">
-          <p>Natural language is parsed locally. AI assigns a project after capture.</p>
-          <button class="primary-button" type="submit">Add task <span aria-hidden="true">↵</span></button>
-        </div>
+        <label class="sr-only" for="text">New task</label>
+        <input id="text" name="text" type="text" maxlength="10000" placeholder="Write a task…" required>
+        <button class="primary-button" type="submit">Add <span aria-hidden="true">↵</span></button>
       </form>
     </section>
 
-    <section class="workspace" aria-label="Project workspace">
-      <aside class="project-sidebar">
-        <header class="section-heading">
-          <div>
-            <p class="eyebrow">PORTFOLIO</p>
-            <h2>Projects</h2>
-          </div>
-          <span class="count" id="count-projects">·</span>
-        </header>
-        <div class="project-list" id="projects" role="listbox" aria-label="Projects">
-          <p class="empty">loading projects…</p>
+    <section class="task-workspace" aria-labelledby="tasks-heading">
+      <header class="workspace-heading">
+        <div>
+          <p class="eyebrow">YOUR WORK</p>
+          <h2 id="tasks-heading">Tasks <span class="count" id="task-count">0</span></h2>
         </div>
-      </aside>
+        <label class="search-field" for="search">
+          <span aria-hidden="true">⌕</span>
+          <span class="sr-only">Filter tasks</span>
+          <input id="search" type="search" placeholder="Filter tasks" autocomplete="off">
+          <kbd>/</kbd>
+        </label>
+      </header>
 
-      <article class="project-detail" id="project-detail">
-        <div class="project-empty" id="project-empty">
-          <span class="empty-mark" aria-hidden="true">┈●┈</span>
-          <h2>Select a project</h2>
-          <p>Open its big-picture goal, projected path, parallel lanes, and dependencies.</p>
+      <nav class="filter-strip" aria-label="Task filters">
+        <div class="filter-scroll" id="filters">
+          <button class="filter-chip active" type="button" data-filter-kind="all">All</button>
         </div>
+      </nav>
 
-        <div id="project-content" hidden>
-          <header class="project-header">
-            <div>
-              <div class="project-kicker">
-                <span id="project-status">ACTIVE</span>
-                <span class="publish-badge" id="project-publish" hidden>PUBLIC</span>
-              </div>
-              <h2 id="project-name"></h2>
-            </div>
-            <button class="secondary-button" id="edit-project" type="button">Edit overview</button>
-          </header>
-          <div class="proposal-bar" id="project-proposal-actions" hidden>
-            <p><strong>AI proposal</strong><span>Review this project before it becomes part of the accepted plan.</span></p>
-            <div><button class="secondary-button" id="dismiss-project" type="button">Dismiss</button><button class="primary-button" id="accept-project" type="button">Accept</button></div>
-          </div>
-
-          <section class="goal-card" aria-labelledby="goal-heading">
-            <p class="eyebrow" id="goal-heading">BIG PICTURE</p>
-            <p class="goal" id="project-goal"></p>
-            <div class="horizon" id="project-horizon"></div>
-          </section>
-
-          <section class="timeline-section" aria-labelledby="timeline-heading">
-            <header class="section-heading timeline-heading">
-              <div>
-                <p class="eyebrow">PROJECTED PATH</p>
-                <h3 id="timeline-heading">Timeline</h3>
-              </div>
-              <div class="timeline-actions"><p><span class="legend-dot"></span> dotted lines show dependencies</p><button class="secondary-button" id="add-node" type="button">+ Add sub-task</button></div>
-            </header>
-            <div class="timeline-scroll" id="timeline-scroll" tabindex="0" aria-label="Scrollable project timeline">
-              <div class="timeline" id="timeline"></div>
-            </div>
-          </section>
-
-          <section class="project-tasks" aria-labelledby="project-tasks-heading">
-            <header class="section-heading">
-              <div>
-                <p class="eyebrow">EXECUTION</p>
-                <h3 id="project-tasks-heading">Project tasks</h3>
-              </div>
-              <span class="count" id="count-project-tasks">0</span>
-            </header>
-            <ul class="task-list" id="project-task-list"><li class="empty">no linked tasks</li></ul>
-          </section>
+      <div class="task-surface" id="task-surface" aria-busy="true">
+        <ul class="task-tree" id="tasks" aria-label="Tasks">
+          <li class="loading-row">Loading tasks…</li>
+        </ul>
+        <div class="empty-state" id="empty-state" hidden>
+          <span aria-hidden="true">✓</span>
+          <h3>Nothing here</h3>
+          <p id="empty-message">Add a task above to get started.</p>
         </div>
-      </article>
-    </section>
+      </div>
 
-    <section class="inbox-grid" aria-label="Task lists">
-      <article>
-        <header class="section-heading">
-          <div><p class="eyebrow">TASKS</p><h2>Open</h2></div>
-          <span class="count" id="count-open">·</span>
-        </header>
-        <ul class="task-list" id="open"><li class="empty">loading…</li></ul>
-      </article>
-      <article>
-        <header class="section-heading">
-          <div><p class="eyebrow">CAPTURE QUEUE</p><h2>Pending</h2></div>
-          <span class="count" id="count-inbox">·</span>
-        </header>
-        <ul class="task-list" id="inbox"><li class="empty">—</li></ul>
-      </article>
+      <details class="pending-panel" id="pending-panel" hidden>
+        <summary><span>Pending captures</span><span class="count" id="inbox-count">0</span></summary>
+        <p>These captures are waiting to be reconciled into the task list.</p>
+        <ul id="inbox" class="pending-list"></ul>
+      </details>
     </section>
 
     <footer>private local workspace · token-gated · trusted networks only</footer>
   </main>
 
-  <dialog id="project-editor">
-    <form method="dialog" id="project-form">
+  <dialog class="task-dialog" id="task-editor" aria-labelledby="editor-heading" aria-describedby="editor-hint">
+    <form id="task-form" method="dialog" autocomplete="off">
       <header class="dialog-header">
-        <div><p class="eyebrow">PROJECT OVERVIEW</p><h2>Edit big picture</h2></div>
-        <button class="icon-button" value="cancel" aria-label="Close" type="submit" formnovalidate>×</button>
+        <div>
+          <p class="eyebrow">EDIT TASK</p>
+          <h2 id="editor-heading">Make it precise</h2>
+        </div>
+        <button class="icon-button" id="close-editor" type="button" aria-label="Close editor">×</button>
       </header>
-      <label>Big-picture goal<textarea id="edit-goal" rows="5" required></textarea></label>
-      <div class="field-row">
-        <label>Projected start<input id="edit-start" type="date"></label>
-        <label>Target finish<input id="edit-target" type="date"></label>
-      </div>
-      <label class="toggle-row"><input id="edit-publish" type="checkbox"><span>Publish approved overview on the public tasks site</span></label>
-      <p class="privacy-note">Integration evidence and private notes are never included in the public projection.</p>
-      <div class="dialog-actions">
-        <button class="secondary-button" value="cancel" type="submit" formnovalidate>Cancel</button>
-        <button class="primary-button" id="save-project" value="default" type="submit">Save overview</button>
-      </div>
-    </form>
-  </dialog>
-
-  <dialog id="node-editor">
-    <form method="dialog" id="node-form">
-      <header class="dialog-header">
-        <div><p class="eyebrow">TIMELINE ITEM</p><h2 id="node-editor-title">Edit sub-task</h2></div>
-        <button class="icon-button" value="cancel" aria-label="Close" type="submit" formnovalidate>×</button>
-      </header>
-      <label>Title<input id="edit-node-title" type="text" required></label>
-      <div class="field-row">
-        <label>Lane<select id="edit-node-lane"></select></label>
-        <label>Status<select id="edit-node-status"><option value="suggested">Suggested</option><option value="planned">Planned</option><option value="active">Active</option><option value="blocked">Blocked</option><option value="done">Done</option><option value="dismissed">Dismissed</option></select></label>
-      </div>
-      <div class="field-row">
-        <label>Start<input id="edit-node-start" type="date"></label>
-        <label>Finish<input id="edit-node-end" type="date"></label>
-      </div>
-      <fieldset id="dependency-fieldset">
-        <legend>Depends on</legend>
-        <div class="dependency-options" id="dependency-options"></div>
-      </fieldset>
-      <div class="proposal-bar compact" id="node-proposal-actions" hidden>
-        <p><strong>AI-proposed sub-task</strong><span>Accept it into the working plan or dismiss it.</span></p>
-        <div><button class="secondary-button" id="dismiss-node" value="cancel" type="button">Dismiss</button><button class="secondary-button" id="accept-node" value="cancel" type="button">Accept</button></div>
+      <label class="editor-field" for="edit-text">
+        <span>Task</span>
+        <input id="edit-text" type="text" maxlength="10000" required>
+      </label>
+      <p class="editor-hint" id="editor-hint">Click anywhere in the text to place the caret. Enter saves; Esc closes.</p>
+      <div class="structure-actions" aria-label="Task structure">
+        <button class="secondary-button" id="outdent-task" type="button"><span aria-hidden="true">←</span> Outdent</button>
+        <button class="secondary-button" id="indent-task" type="button">Indent <span aria-hidden="true">→</span></button>
+        <button class="danger-button" id="delete-task" type="button">Delete</button>
       </div>
       <div class="dialog-actions">
-        <button class="secondary-button" value="cancel" type="submit" formnovalidate>Cancel</button>
-        <button class="primary-button" id="save-node" value="default" type="submit">Save sub-task</button>
+        <button class="secondary-button" id="cancel-editor" type="button">Cancel</button>
+        <button class="primary-button" type="submit">Save <span aria-hidden="true">↵</span></button>
       </div>
     </form>
   </dialog>

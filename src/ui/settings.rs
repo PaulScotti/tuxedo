@@ -82,7 +82,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             Some(format!("{}  (] to toggle)", on(app.prefs.layout.right))),
         ),
         (
-            "  show done due today",
+            "  show recent completed",
             Some(format!("{}  (H to toggle)", on(app.prefs.show_done))),
         ),
         (

@@ -1,7 +1,7 @@
 //! Metadata pickers that float over the add-task dialog. Triggered by `/` in
 //! Insert mode, each overlay collects a specific piece of metadata (due date,
-//! recurrence, priority, threshold) or routes back to the existing
-//! autocomplete popup for projects/contexts, then writes the result into the
+//! recurrence, priority, threshold) or routes to context autocomplete, then
+//! writes the result into the
 //! draft buffer using a small set of `apply_*` helpers.
 //!
 //! State lives on `DraftState::overlay`. The flow is:
@@ -33,7 +33,6 @@ pub enum SlashKind {
     Recurrence,
     Threshold,
     Priority,
-    Project,
     Context,
 }
 
@@ -71,12 +70,6 @@ pub const SLASH_ENTRIES: &[SlashEntry] = &[
         description: "A · B · C",
         cmd: "/prio",
         kind: SlashKind::Priority,
-    },
-    SlashEntry {
-        label: "+ Project",
-        description: "attach to a project",
-        cmd: "/proj",
-        kind: SlashKind::Project,
     },
     SlashEntry {
         label: "@ Context",
@@ -361,7 +354,7 @@ impl App {
 
     /// Accept the highlighted entry. Removes the `/filter` literal and then
     /// either opens a second overlay (Due/Rec/Threshold/Priority) or inserts
-    /// a sigil so the existing autocomplete popup takes over (Project/Context).
+    /// a sigil so context autocomplete takes over.
     pub fn slash_accept(&mut self) {
         let Some(DraftOverlay::SlashMenu(state)) = self.draft.overlay() else {
             return;
@@ -385,7 +378,6 @@ impl App {
             SlashKind::Threshold => self.open_calendar(CalendarTarget::Threshold),
             SlashKind::Recurrence => self.open_recurrence_builder(),
             SlashKind::Priority => self.open_priority_chooser(),
-            SlashKind::Project => self.insert_sigil_at_cursor('+'),
             SlashKind::Context => self.insert_sigil_at_cursor('@'),
         }
     }
@@ -1294,21 +1286,6 @@ mod tests {
         ));
         // The `/` literal is gone.
         assert_eq!(app.draft.text(), "");
-    }
-
-    #[test]
-    fn slash_accept_proj_inserts_sigil_and_no_overlay() {
-        let mut app = build_app("");
-        app.draft_set("Buy milk ".into());
-        app.draft_insert_char('/');
-        app.maybe_open_slash_menu();
-        // Filter to /proj.
-        app.draft_insert_char('p');
-        app.draft_insert_char('r');
-        app.draft_insert_char('o');
-        app.slash_accept();
-        assert!(app.draft.overlay().is_none());
-        assert!(app.draft.text().ends_with('+'));
     }
 
     #[test]

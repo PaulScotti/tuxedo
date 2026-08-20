@@ -1,136 +1,342 @@
 # tuxedo
 
-A fast, keyboard-driven terminal UI for [todo.txt](http://todotxt.org/).
-Vim-style bindings, atomic writes, instant external-edit detection, and five
-hand-tuned themes — all in a single static binary.
+A fast, task-first [todo.txt](https://github.com/todotxt/todo.txt) manager for
+the terminal, browser, and shell. Tuxedo keeps the durable format readable,
+adds literal-tab sub-tasks, and writes every change atomically.
 
 ```sh
 brew install tuxedo
+tuxedo ~/todo.txt
 ```
 
 [![CI](https://github.com/webstonehq/tuxedo/actions/workflows/ci.yml/badge.svg)](https://github.com/webstonehq/tuxedo/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/webstonehq/tuxedo?logo=github)](https://github.com/webstonehq/tuxedo/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
-[![Rust](https://img.shields.io/badge/rust-2024-orange.svg?logo=rust)](https://www.rust-lang.org)
 
-![tuxedo demo](docs/demo.gif)
+![tuxedo task tree](docs/screenshots/list.svg)
 
-For a more in-depth walkthrough, please watch [this video](https://www.youtube.com/watch?v=mT1tg6SQ_Ag) by [@IogaMaster](https://github.com/IogaMaster).
+## The model
 
-## Highlights
+Each task is still one line of plain text. A literal leading tab makes a task
+a child of the nearest preceding shallower task:
 
-- **Pure todo.txt.** Reads and writes the [standard format](https://github.com/todotxt/todo.txt) — every line is plain text you can edit with anything else.
-- **TUI and CLI in one binary.** Run `tuxedo` for the interactive UI, or `tuxedo <command>` for a [todo.txt-cli](https://github.com/todotxt/todo.txt-cli)-compatible command line (`add`, `ls`, `do`, `pri`, `archive`, …) — scriptable, with `--json` output and `$TODO_DIR` / `$TODO_FILE` / `$DONE_FILE` support.
-- **Natural-language add.** Type prose into the add prompt — `Pay rent monthly on the first, show 3 days before due, project home` — and tuxedo rewrites it to canonical todo.txt for you to review and save. Local, offline, no AI service.
-- **Phone capture.** Press `s` for a QR pointing at a tiny PWA on your machine's LAN — type tasks from your phone and they appear in the list. Captures land in a sibling `inbox.txt` first, so any tool that can append a line (shell, iOS Shortcuts, cron) is also a capture source.
-- **Vim keys, no surprises.** `j` / `k` to move, `dd` to delete, `gg` / `G` to jump, `u` to undo (50 levels), chord prompts (`gg`, `dd`, `fp`, `fc`) with a 600 ms window.
-- **Command palette.** `:` or `Ctrl-P` opens a fuzzy palette over every action — type a few letters, hit Enter. Task search with `/` uses case-insensitive contiguous terms, so short searches stay precise.
-- **Atomic, sync-friendly writes.** Every change goes through write-temp-then-rename. If another process — Dropbox, an editor, a script — modifies the file, tuxedo reloads on the next keypress (or within ~250 ms while idle) and flashes a notice.
-- **Sibling-file archive.** `A` moves completed tasks to `done.txt` next to your file, atomically.
-- **Filter, sort, multi-select.** Cycle by `+project` or `@context`, sort by due date / priority / file order, and bulk-complete or bulk-delete in visual mode.
-- **Saved searches.** Name the active `/`-search with `fs`, then recall it any time by cycling saved filters with `ff`. Stored as plain `filter.<name>` lines in the config — hand-editable like everything else.
-- **Five built-in themes, three densities.** Cycle with `T` and `D`; ready-made Catppuccin, Gruvbox, and TokyoNight themes live under `docs/themes/`. Choices persist across runs.
-- **No daemon, no database, no cloud.** One file in, one file out.
+```text
+(A) 2026-07-18 Prepare board update @Paul due:2026-07-22
+	2026-07-18 Refresh operating metrics @Paul
+	2026-07-18 Tighten the product narrative @Paul
+		2026-07-18 Check final numbers with finance @Paul
+2026-07-18 Schedule dentist @phone
+```
 
-## Screens
+Only tabs at the beginning of a line are structural. Leading spaces remain
+ordinary text. Tuxedo never adds hidden parent identifiers. When a task changes
+on a later date, it persists a compact `modified:YYYY-MM-DD` token; same-day
+changes are inferred from the creation or completion date and add no redundant
+characters. That bookkeeping stays out of task rows, editing, search, clipboard
+text, browser views, and the static website.
 
-| | |
+Sub-tasks behave like normal tasks: they can have priorities, contexts, dates,
+recurrence, notes, and their own children. Moving a task moves its entire
+subtree. A newly captured sub-task is placed after the parent's descendants
+and inherits the parent's contexts when none are supplied. Deleting a parent
+promotes its descendants one level so work does not disappear.
+
+`@word` is a Context. `+word` has no special meaning and is kept as ordinary
+task text.
+
+## TUI
+
+Run `tuxedo` for the default file or pass a file explicitly:
+
+```sh
+tuxedo
+tuxedo ~/todo.txt
+tuxedo ~/todo.txt ~/personal_todo.txt
+tuxedo --sample
+```
+
+Passing a second file keeps tasks tagged `@Personal` in that file while the
+TUI presents both files as one list. New tasks and edits are routed by their
+current tag, so adding `@Personal` moves a task to the personal file and
+removing it moves the task back to the primary file.
+
+Pointer and keyboard input work at the same time. Click once to select a task.
+Double-click it, or press Enter, to open the editor. Click anywhere in the text
+to place the caret, type directly, and press Enter to save. Creation and
+last-modified dates stay out of the typing surface and are preserved
+automatically. Escape cancels.
+
+The Add Task and Add Sub-task forms include separate Task and optional Notes
+fields. Use `Tab` or the mouse to move between them. New-task forms also have
+an **Already done?** checkbox for capturing work that was completed before it
+was recorded; focus it with `Tab` and press `Enter`, or click it directly.
+After a task is saved, Tuxedo selects it. If the active Context, Combo, or
+search would hide it, Tuxedo falls back to the unfiltered task list first.
+
+To move existing work beneath another task, select the moving task, press
+`Tab`, then click its new parent anywhere in the visible list. The tasks do not
+need to be adjacent. The complete subtree moves with its relative nesting
+intact. Arrow keys plus Enter can choose the parent without the mouse; Escape
+cancels. `Shift-Tab` moves a subtree one level outward immediately.
+
+The essential keys are deliberately small:
+
+| Key | Action |
 | --- | --- |
-| **Empty state** • cell-bowtie mark and quick-start when the file has no tasks | ![empty](docs/screenshots/empty.svg) |
-| **List** • list of todos, optionally grouped | ![empty](docs/screenshots/list.svg) |
-| **Archive** • completed tasks grouped by completion date | ![archive](docs/screenshots/archive.svg) |
-| **Filter sidebar active** • `fp` cycles projects with j/k, `fc` cycles contexts; saved searches list under a **SAVED** heading with live match counts | ![filter](docs/screenshots/filter.svg) |
-| **Command palette** • `:` or `Ctrl-P` opens a fuzzy palette over every action | ![command palette](docs/screenshots/command-palette.svg) |
-| **Help** • `?` opens the full keybindings overlay | ![help](docs/screenshots/help.svg) |
+| `j` / `↓`, `k` / `↑` | Select the next or previous task |
+| click / double-click | Select / edit a task |
+| `n` | Add a root task |
+| `N` | Add a sub-task below the selected task |
+| `Enter` | Edit the selected task; save a form or toggle its focused control |
+| `Tab`, then click a task | Move the selected subtree under that task |
+| `Shift-Tab` | Move the selected subtree one level outward |
+| `x` | Complete or reopen a task |
+| `P` | Toggle Pending; pending tasks group immediately above Waiting |
+| `W` | Toggle Waiting |
+| `dd` / `Delete` | Delete a task |
+| `r` | Reschedule |
+| `p` | Cycle the common letter priorities |
+| `u` | Undo |
+| `/` | Search task text |
+| `[` / `]` | Toggle the FILTERS / selected-task detail sidebar |
+| `s` | Open the LAN task workspace and QR |
+| `V` | Generate, commit, and push the static tasks website |
+| `:` | Open the command palette |
+| `?` / `,` / `q` | Help / settings / quit |
 
-<details>
-    <summary>How to generate the screenshots and demo</summary>
-    <p>The screenshots in the table above are checked-in SVGs. Regenerate them with:</p>
-    <pre>mise run screenshots</pre>
-    <p>The hero GIF at the top is recorded with <a href="https://github.com/charmbracelet/vhs">vhs</a> from <code>docs/demo.tape</code>. Regenerate it with:</p>
-    <pre>mise run demo</pre>
-</details>
+The command palette holds less-frequent actions such as layout, theme,
+calendar sync, notes, saved searches, and bulk operations.
+Custom normal-mode bindings can override the defaults; see
+[Keybindings](#keybindings).
+
+The selected-task detail sidebar shows `created` and `last modified` as
+separate fields. For a new task, last modified is inferred from created without
+duplicating it in the file. A whole-file mtime is never presented as if it
+belonged to one task.
+
+Completing a task adds the standard `x` prefix and completion date without
+moving it. The row remains in its owning `todo.txt` or `personal_todo.txt`.
+
+The TUI starts focused on the **Paul+Personal** Combo, showing tasks tagged
+`@Paul` or `@Personal`. Select the active Combo in the left sidebar to clear it
+when you want the full list.
+
+### Contexts, Combos, and search
+
+Contexts are the only categorical task labels. The left sidebar shows each
+`@context`, plus useful Combos:
+
+- **Work**: anything without `@Personal`, `@JournalClub`, or `@Reading`
+- **Paul+Personal**: `@Paul` or `@Personal`
+- **Employees**: assigned contexts other than Paul, Personal, or Tanishq
+- **C-Suite**: `@Paul` or `@Tanishq`
+- **No Context**: tasks with no Context
+
+Filtering never detaches a matching child from its visible ancestry. Sorting
+also keeps each tree intact, using the most urgent visible task in a tree to
+place the whole block.
+
+Search is case-insensitive and matches contiguous terms in the task body.
+Saved searches can be named and recalled from the command palette or sidebar.
+
+### Browser task workspace
+
+Press `s` while the TUI is running. Tuxedo binds a small token-gated HTTP
+server on the local network and shows its URL and QR code. The browser view is
+a responsive task workspace, not a separate data store. It supports:
+
+- root-task and sub-task capture;
+- Context and Combo filters plus text search;
+- edit, complete, delete, indent, and outdent;
+- Enter to save and Escape to cancel;
+- conflict detection when the underlying file changed.
+
+Root captures without an explicit Context default to `@Paul`. New sub-tasks
+inherit their parent's Contexts unless the draft supplies another one.
+
+The token and selected port are persisted in `config.toml` so a phone bookmark
+survives restarts. Treat the URL as a secret, use it only on a trusted network,
+and keep the TUI open while using it. This local server does not provide TLS or
+internet exposure.
+
+Captures from `inbox.txt` remain visible as pending until the TUI reconciles
+them. This also makes a shell script, Shortcut, or cron job that appends a line
+to the sibling `inbox.txt` a valid capture source.
+
+## One-shot CLI
+
+A recognized command runs without opening the TUI. Task numbers are 1-based
+file positions. Human output restores leading tabs; JSON output provides a
+numeric `depth` field.
+
+```sh
+tuxedo add "Prepare board update @Paul due:2026-07-22"
+tuxedo subtask 1 "Refresh operating metrics"
+tuxedo indent 4
+tuxedo outdent 4
+tuxedo ls @Paul
+tuxedo ls "+literal text"
+tuxedo do 2
+tuxedo ls --json | jq .
+```
+
+Filtered lists include the needed ancestors and keep every visible tree in
+structural order.
+
+| Command | Alias | Arguments | Description |
+| --- | --- | --- | --- |
+| `add` | `a` | `TEXT...` | Add a root task; local date phrases are accepted |
+| `subtask` | | `N TEXT...` | Add a child after task `N`'s subtree |
+| `indent` | | `N` | Make task `N` and its subtree a child of its previous sibling |
+| `outdent` | | `N` | Promote task `N` and its subtree one level |
+| `append` | `app` | `N TEXT...` | Append text to a task |
+| `prepend` | `prep` | `N TEXT...` | Prepend text to a task body |
+| `replace` | | `N TEXT...` | Replace a task while preserving its depth |
+| `pri` | `p` | `N PRIORITY` | Set priority `1`–`9` or `A`–`Z` |
+| `depri` | `dp` | `N...` | Clear priority |
+| `done` | `do`, `complete` | `N...` | Complete tasks; recurring tasks spawn successors |
+| `del` | `rm` | `N [TERM]` | Delete a task, or remove one exact term; `-f` skips confirmation |
+| `list` | `ls` | `[TERM...]` | Filter by `@context` and/or plain text |
+| `listpri` | `lsp` | `[PRIORITY]` | List prioritized tasks with their ancestors |
+| `listcon` | `lsc` | | List Contexts |
+| `gcal` | | `auth\|plan\|sync` | Authorize, preview, or perform calendar sync |
+| `site` | | `sync` | Generate, commit, and push the static task site |
+
+Add `--json` to any one-shot command for machine-readable output. `-f` and
+`--force` apply to destructive commands. JSON exposes `created` and `modified`
+as separate fields; its `raw` field remains the clean, directly editable task
+text.
+
+### File resolution
+
+The TUI accepts an explicit primary file and an optional second personal file.
+Without a primary argument, both surfaces check `$TODO_FILE`, then
+`$TODO_DIR/todo.txt`, then an existing `./todo.txt`. If none exists, the TUI
+shows its create/sample prompt; a one-shot command uses the bundled sample.
+Set `TODO_FILE` when scripting against a non-default file.
+
+```sh
+export TODO_DIR="$HOME/Documents/todo"
+export TODO_FILE="$TODO_DIR/todo.txt"
+```
+
+Every mutation uses a temporary file plus atomic rename. If another editor or
+sync tool changes the file, the TUI reloads it before accepting another
+mutation.
+
+## Task format
+
+Tuxedo reads standard todo.txt prefixes and adds a compact set of metadata:
+
+| Syntax | Meaning |
+| --- | --- |
+| leading `Tab` | One structural depth level |
+| `(1)`–`(9)`, `(A)`–`(Z)` | Priority |
+| `(P)`, `(W)` | Pending or waiting bucket |
+| `YYYY-MM-DD` | Creation date |
+| `x DONE CREATED ...` | Completed task |
+| `@context` | Context |
+| `due:YYYY-MM-DD` | Due date |
+| `t:YYYY-MM-DD` | Hide until threshold date |
+| `l:30m`, `l:1h` | Estimated length |
+| `rec:1d`, `rec:1b` | Repeat after completion by calendar day or weekday (Mon-Fri) |
+| `rec:+1d`, `rec:+1b` | Strict repeat anchored to the prior due date |
+| `notes:"..."` | Optional inline notes, managed through the Add/Edit Task pop-up |
+| `modified:YYYY-MM-DD` | Later modification date; omitted when creation/completion already implies it |
+
+Natural-language capture runs locally. In the TUI, for example, `Pay rent
+monthly on the first, show 3 days before due @home` is previewed as canonical
+metadata before it is saved.
+
+## Static task site
+
+Press `V` in the TUI, choose **sync tasks website** from the command palette,
+or run `tuxedo [TODO] site sync` to generate a display-only site under `tasks/`
+in a Git repository, commit changed output, and push the current branch. Set
+its destination explicitly:
+
+```sh
+export TUXEDO_TASKS_SITE_REPO="$HOME/src/my-pages"
+tuxedo "$TODO_FILE" site sync
+```
+
+The export has an all-tasks page, Context and Combo pages, due buckets, and
+nested task trees. `@Personal` tasks are absent from every normal page state.
+The export is static, so anything intentionally embedded in it is public rather
+than access-controlled. Because sync performs a git commit and push, inspect the
+destination before running it.
+
+## Configuration
+
+Preferences live at
+`${XDG_CONFIG_HOME:-$HOME/.config}/tuxedo/config.toml`. Settings changes are
+saved automatically, and external edits are hot-reloaded.
+
+```toml
+theme = Muted Slate
+density = compact
+sort = due
+show_left = true
+show_right = false
+show_line_num = true
+show_status_bar = true
+show_done = false
+show_future = false
+week_start = sunday
+hide_keys = uid, sync
+filter.weekly = weekly report
+```
+
+`density` accepts `compact`, `cozy`, or `comfortable`; `sort` accepts `due`,
+`priority`, or `file`; and `week_start` accepts `sunday` or `monday`.
+`share_token` and `share_port` are written when the browser workspace is first
+opened. Do not publish `share_token` with shared dotfiles.
+
+### Keybindings
+
+Custom bindings live at
+`${XDG_CONFIG_HOME:-$HOME/.config}/tuxedo/keybinds.toml`:
+
+```toml
+[normal]
+begin_add = "Ctrl-n"
+begin_subtask = "Alt-n"
+indent_task = "Tab"
+outdent_task = "Shift-Tab"
+open_help = ["F1", "?"]
+sync_tasks_site = "V"
+```
+
+Binding names are the accepted snake_case actions (see
+[`src/action.rs`](src/action.rs)). Values may be one key, an array, or a
+two-key chord. Custom bindings take precedence over built-ins.
 
 ## Themes
 
-`T` opens a picker over five built-in themes, including Terminal, which respects your terminal palette.
+Built-ins are Muted Slate, Dawn, Nord, Matrix, and Terminal. Open the theme
+picker from settings or the command palette. Terminal inherits the terminal's
+background.
 
-| Muted Slate (default) | Dawn |
-| --- | --- |
-| ![muted slate](docs/screenshots/theme-muted-slate.svg) | ![dawn](docs/screenshots/theme-dawn.svg) |
-| **Nord** | **Matrix** |
-| ![nord](docs/screenshots/theme-nord.svg) | ![matrix](docs/screenshots/theme-matrix.svg) |
+Custom `*.toml` themes belong in
+`${XDG_CONFIG_HOME:-$HOME/.config}/tuxedo/themes/`. Complete examples are in
+[`docs/themes`](docs/themes). A color is `#rrggbb`, `reset`, or `transparent`.
+Every custom theme supplies `name` plus these color fields:
 
-### Custom themes
-
-Beyond the built-ins, tuxedo loads any `*.toml` file you drop in
-`${XDG_CONFIG_HOME:-$HOME/.config}/tuxedo/themes/`. Each one joins the `T`
-picker in sorted filename order. Ready-made themes live in
-[`docs/themes/`](docs/themes) — copy one in and press `T`:
-
-```sh
-mkdir -p ~/.config/tuxedo/themes
-curl -o ~/.config/tuxedo/themes/gruvbox-dark-soft.toml \
-  https://raw.githubusercontent.com/webstonehq/tuxedo/main/docs/themes/gruvbox-dark-soft.toml
+```text
+bg panel border fg dim accent cursor selection statusbar status_fg
+mode_fg mode_bg pri_a pri_b pri_c pri_d pri_other subtask context
+due overdue today done selected matched
 ```
 
-<details>
-<summary>Theme file format and field reference</summary>
-
-A theme file is one `key = value` per line. `name` is the label shown in the
-picker; every other field is a color value. All fields are required: a file
-missing one, carrying an unparseable color, or whose `name` collides with
-another theme is skipped with a warning at startup.
-
-**Color values** accept two forms:
-
-- `#rrggbb` — a solid hex color (case-insensitive).
-- `reset` or `transparent` — inherits the terminal emulator's own background
-  color. Useful for `bg`, `panel`, and `statusbar` when you want your
-  terminal's opacity, blur, or wallpaper to show through while keeping a
-  custom text palette. Both keywords are case-insensitive and behave
-  identically (same effect as the built-in **Terminal** theme).
-
-| Field | Colors |
-| --- | --- |
-| `name` | label shown in the `T` picker (the only non-color field) |
-| `bg` | window background |
-| `panel` | filter and detail panel background |
-| `border` | panel and modal borders |
-| `fg` | primary text |
-| `dim` | secondary / muted text |
-| `accent` | logo, headings, hints, and selection markers |
-| `cursor` | current row, and the highlighted row in the `T` picker |
-| `selection` | set to the same value as `selected` |
-| `statusbar` | status bar background |
-| `status_fg` | status bar text |
-| `mode_fg` / `mode_bg` | mode chip text / background |
-| `pri_a` `pri_b` `pri_c` `pri_d` | priorities A through D |
-| `pri_other` | priorities E through Z |
-| `project` | `+project` tags |
-| `context` | `@context` tags |
-| `due` | `due:` date |
-| `overdue` | past-due date |
-| `today` | date due today |
-| `done` | completed tasks |
-| `selected` | selected-row background (visual mode) and the active filter |
-| `matched` | search-match highlight |
-
-</details>
+Invalid or incomplete files are skipped with a startup warning.
 
 ## Install
 
-### Homebrew (macOS, Linux)
+### Homebrew
 
 ```sh
 brew install tuxedo
 ```
-
-### Prebuilt binaries
-
-Download the archive for your platform from the [latest release](https://github.com/webstonehq/tuxedo/releases/latest) and put `tuxedo` on your `PATH`.
-
-Targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`. Each archive ships with a `.sha256` checksum.
 
 ### From source
 
@@ -138,665 +344,29 @@ Targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-
 cargo install --git https://github.com/webstonehq/tuxedo
 ```
 
-Or clone and build:
+Or clone and build a release binary:
 
 ```sh
 git clone https://github.com/webstonehq/tuxedo
 cd tuxedo
 cargo build --release
-./target/release/tuxedo [FILE]
+./target/release/tuxedo --sample
 ```
 
-Requires the Rust 2024 edition (recent stable toolchain).
-
-## Usage
-
-`tuxedo` is two things in one binary: an interactive TUI, and a one-shot
-command line. With no subcommand it launches the TUI; with a recognized
-subcommand it runs the [command line](#command-line-interface) and exits.
-
-```sh
-tuxedo [FILE]      # launch the TUI on FILE (created if missing)
-tuxedo             # TUI on the default file (see resolution below)
-tuxedo --sample    # open the bundled sample file in the temp dir
-tuxedo <command>   # run a one-shot CLI command — see "Command-line interface"
-tuxedo update      # print upgrade instructions for your install
-tuxedo --help
-tuxedo --version
-```
-
-When a newer release is available, the status bar shows `↑ <version> (tuxedo
-update)` next to the version. The check runs in the background, is cached at
-`$XDG_CACHE_HOME/tuxedo/latest_version.json` for 24 h, and fails silently
-when offline. Set `TUXEDO_NO_UPDATE_CHECK=1` to disable.
-
-### Which file tuxedo opens
-
-Both the TUI and the CLI resolve the todo file the same way, in order:
-
-1. An explicit `FILE` argument (TUI only).
-2. `$TODO_FILE`, if set.
-3. `$TODO_DIR/todo.txt`, if `$TODO_DIR` is set.
-4. `./todo.txt` in the current directory, if it exists.
-5. Otherwise the TUI shows a first-run prompt — press `c` to create
-   `./todo.txt` here, or `s` to open a sample todo.txt in the system temp
-   directory so you can poke around without committing to a path. (The
-   one-shot CLI is non-interactive and uses the sample directly.)
-
-The archive file is `$DONE_FILE` if set, otherwise a sibling `done.txt` next
-to the todo file. The file (and any missing parent directories) is created on
-first use. These are the same `TODO_DIR` / `TODO_FILE` / `DONE_FILE` variables
-todo.txt-cli uses, so an existing `todo.cfg` works as-is:
-
-```sh
-export TODO_DIR="$HOME/Documents/todo"
-export TODO_FILE="$TODO_DIR/todo.txt"
-export DONE_FILE="$TODO_DIR/done.txt"
-```
-
-Edits are persisted on every change via atomic write (write `.tmp`, rename).
-
-If the file changes on disk (another editor, a sync client, a script),
-tuxedo notices on the next keypress, or within ~250 ms while idle, and
-reloads. The keystroke that triggered the reload is consumed — press it
-again to act on the fresh state — and the status bar flashes a notice.
-
-Pressing `A` appends every completed task to a sibling `done.txt` and
-removes them from the working file (atomically: `done.txt` is written
-before the originals are dropped). `a` toggles the archive view so you
-can browse, un-archive, or permanently delete past tasks.
-
-## Command-line interface
-
-When the first argument is a recognized subcommand, tuxedo runs a one-shot
-command instead of launching the TUI. The surface mirrors
-[todo.txt-cli](https://github.com/todotxt/todo.txt-cli/wiki/Usage) — same
-commands, aliases, task numbering, and output — so it's a drop-in for scripts
-and aliases.
-
-```sh
-tuxedo add "Pay rent +home @bank due:2026-07-01"   # or: tuxedo a "..."
-tuxedo ls @bank                                     # filter by context
-tuxedo do 3                                          # mark task 3 complete
-tuxedo pri 3 1                                        # set priority
-tuxedo archive                                        # move done tasks to done.txt
-tuxedo ls --json | jq .                              # machine-readable output
-```
-
-| Command | Aliases | Arguments | Description |
-| --- | --- | --- | --- |
-| `add` | `a` | `TEXT...` | Add a task (natural-language dates supported, same as the `n` prompt). |
-| `append` | `app` | `N TEXT...` | Append text to task `N`. |
-| `prepend` | `prep` | `N TEXT...` | Prepend text to task `N`. |
-| `replace` | | `N TEXT...` | Replace task `N` entirely. |
-| `pri` | `p` | `N PRIORITY` | Set priority `1`–`9` or `A`–`Z` on task `N`. |
-| `depri` | `dp` | `N...` | Remove priority from the given tasks. |
-| `do` | `done`, `complete` | `N...` | Mark tasks complete (recurring tasks spawn their next instance). |
-| `del` | `rm` | `N [TERM]` | Delete task `N`, or remove just `TERM` from it. Prompts unless `-f`. |
-| `archive` | | | Move completed tasks to the done file. |
-| `list` | `ls` | `[TERM...]` | List tasks. `TERM` is `+project`, `@context`, or free text. |
-| `listall` | `lsa` | `[TERM...]` | List the todo file and the done file. |
-| `listpri` | `lsp` | `[PRIORITY]` | List prioritized tasks (optionally a single priority). |
-| `listproj` | `lsprj` | | List all `+projects`. |
-| `listcon` | `lsc` | | List all `@contexts`. |
-| `projects-ai` | | `plan\|apply\|refresh [CONTEXT.json]` | Assign projectless tasks or stage supervised Terra portfolio suggestions. |
-| `gcal` | | `auth\|plan\|sync` | Authorize Google Calendar, preview numeric-priority due-task slots, or sync events. |
-| `site` | | `sync` | Generate and push the static GitHub Pages tasks view. |
-
-**Task numbers** are 1-based line numbers in the file, exactly as printed by
-`list` — stable regardless of how the list is filtered or sorted. `list`
-sorts by the full line (case-insensitive) and prints a `TODO: X of Y tasks
-shown` footer, matching todo.txt-cli.
-
-**Options:**
-
-- `-f`, `--force` — skip confirmation prompts (e.g. for `del`).
-- `--json` — emit machine-readable JSON instead of text. `list`-style commands
-  print an array of task objects; mutating commands print a result object.
-  No prompts or footers are written in this mode.
-
-Global flags may appear before the subcommand (`tuxedo -f del 3`).
-
-### Google Calendar sync
-
-Google Calendar writes use the Calendar API and OAuth. Put the target calendar,
-busy-calendar IDs, and OAuth client credentials in the repo-local `.env`:
-
-```sh
-TUXEDO_GCAL_TARGET_CALENDAR_ID=primary
-TUXEDO_GCAL_BUSY_CALENDAR_IDS=primary,other@example.com
-TUXEDO_GCAL_TIMEZONE=America/Los_Angeles
-GOOGLE_CLIENT_ID=...
-GOOGLE_CLIENT_SECRET=...
-GOOGLE_REFRESH_TOKEN=
-```
-
-Then run:
-
-```sh
-tuxedo gcal auth    # opens a local OAuth callback and saves GOOGLE_REFRESH_TOKEN
-tuxedo gcal plan    # prints numeric-priority due-task slots without writing
-tuxedo gcal sync    # inserts/updates/deletes tuxedo-managed events
-```
-
-Events are written directly to `TUXEDO_GCAL_TARGET_CALENDAR_ID` and marked with
-private Google Calendar extended properties so later syncs update or delete
-only tuxedo-managed events. Only incomplete tasks with both `due:` and numeric
-priority `(1)` through `(9)` are scheduled inside 6:30 AM-10 PM; `l:` controls
-duration and defaults to 30 minutes. The TUI does not auto-sync after edits;
-press `C` or run `sync Google Calendar` from the command palette to sync
-manually.
-
-### Tasks website sync
-
-Press `V` in the TUI, run `sync tasks website` from the command palette, or run
-`tuxedo ~/todo site sync` to regenerate `paulscotti.github.io/tasks` and one
-context page per `@context` (`/tasks/paul`, `/tasks/tanishq`, …). The export is
-static HTML grouped by tuxedo's due-date buckets and priority order, with a
-short note that `(A)` is the top priority marker. Tasks containing `@Personal`
-are excluded from every generated page. Tuxedo commits only the generated
-`tasks/` tree and pushes directly to the website repo's active publishing
-branch. Override the repo path with `TUXEDO_TASKS_SITE_REPO` if the checkout
-moves.
-
-**Differences from todo.txt-cli:** `do` marks a task complete but does **not**
-auto-archive it — completed tasks stay in the file until you run `archive` (or
-press `A` in the TUI), matching tuxedo's interactive model. There is no `-d`
-config-file flag; configure paths with the environment variables above.
-
-## Keybindings
-
-Custom normal-mode keybindings can be added in
-`${XDG_CONFIG_HOME:-$HOME/.config}/tuxedo/keybinds.toml`:
-
-The block below lists every rebindable action with the key it ships with —
-copy it, then change the keys you care about and delete the rest (anything you
-leave out keeps its default). A value is a single key or an array of
-alternatives, e.g. `begin_add = ["N", "Ctrl-n"]`.
-
-```toml
-[normal]
-
-# Navigation
-cursor_down    = ["j", "Down"]
-cursor_up      = ["k", "Up"]
-cursor_top     = "gg"
-cursor_bottom  = "G"
-half_page_down = "Ctrl-d"
-half_page_up   = "Ctrl-u"
-
-# Editing
-begin_add            = "n"
-begin_edit           = "e"
-begin_edit_insert    = "i"
-toggle_complete      = "x"
-delete               = "dd"
-reschedule           = "r"
-cycle_priority       = "p"
-begin_prompt_context = "c"
-copy_line            = "yy"
-copy_body            = "yb"
-undo                 = "u"
-# begin_prompt_project defaults to "+", which can't be written here (the
-# parser reads "+" as a modifier separator). Pick another key to move it, e.g.
-# begin_prompt_project = "Alt-p"
-
-# Filtering, sort, view
-begin_search        = "/"
-arm_f               = "f"        # leader for the fp / fc / ff / fs chords
-pick_project        = "fp"
-pick_context        = "fc"
-pick_saved_filter   = "ff"
-save_current_filter = "fs"
-cycle_sort          = "S"
-# ai_organize_projects has no default; invoke it from the command palette or
-# bind it here, e.g. ai_organize_projects = "Alt-a"
-toggle_visual       = "v"
-toggle_selected     = "space"
-go_list             = "l"
-toggle_archive_view = "a"
-archive_completed   = "A"
-toggle_show_done    = "H"
-toggle_show_future  = "F"
-
-# Layout & theme
-toggle_left_pane  = "["
-toggle_right_pane = "]"
-open_theme_picker = "T"
-cycle_density     = "D"
-toggle_line_num   = "L"
-# cycle_theme has no default — bind a key to cycle themes without the picker:
-# cycle_theme = "Ctrl-t"
-
-# System
-open_command_palette = [":", "Ctrl-P"]
-open_share           = "s"
-sync_calendar        = "C"
-sync_tasks_site      = "V"
-toggle_mouse_capture = "Backslash"
-open_help            = "?"
-open_settings        = ","
-escape_stack         = "Esc"
-quit                 = "q"
-```
-
-Custom bindings are checked before the defaults. The default bindings remain
-available unless the same key or two-key chord is bound to another action in
-the file. Action names are snake_case, matching the names in the command
-palette where possible: `toggle_complete`, `pick_project`,
-`open_theme_picker`, and so on. Key names can be single characters, two-key
-chords like `ZZ`, modifier forms like `Ctrl-n` / `Alt-x`, named keys like
-`Esc`, `Enter`, `Tab`, arrows, `Page-Up`, `Page-Down`, or `F1` through `F24`.
-
-### Navigation
-
-| Key | Action |
-| --- | --- |
-| `j` / `↓` | next task |
-| `k` / `↑` | previous task |
-| `gg` | first task |
-| `G` | last task |
-| `Ctrl-d` / `Ctrl-u` | half-page down / up |
-
-### Editing
-
-| Key | Action |
-| --- | --- |
-| `n` | add task |
-| `e` | edit current task in Normal mode (see [Edit dialog](#edit-dialog)) |
-| `i` | edit current task in Insert mode (see [Edit dialog](#edit-dialog)) |
-| `x` | toggle complete |
-| `dd` | delete task |
-| `1`–`9` | set numeric priority on current task |
-| `P` | set/toggle pending priority; due sort places it in `PENDING` above `WAITING` |
-| `W` | set/toggle waiting priority; due sort places it in `WAITING` below `PENDING` |
-| `p` | cycle priority A → B → C → · |
-| `c` | add or remove a context |
-| `+` | add a project |
-| `yy` | copy current line to clipboard |
-| `yb` | copy current body only (no priority, dates, projects, contexts, `key:value`) |
-| `o` | open the current task's linked `note:` file |
-| `O` | safely create and link a Markdown note if needed, then open it |
-| `u` | undo (50 levels) |
-
-### Edit dialog
-
-The edit dialog uses vim-style modal editing. Press `i` to edit the current task
-starting in **Insert mode** — start typing immediately. Press `e` to start in
-**Normal mode** so you can navigate before changing anything. The add prompt
-(`n`) also opens directly in Insert mode.
-
-All text inputs also support readline keys: `Ctrl-A/E/B/F` move, `Ctrl-H/D`
-delete a character, `Ctrl-W` deletes the prior word, `Ctrl-U/K` clears to the
-start/end, and `Alt-B/F/D` moves or deletes by word. When a calendar opens
-after typing `due:` or `t:`, you can type `YYYY-MM-DD` directly and press
-Enter instead of navigating the grid.
-
-The modal keys below apply in Normal mode:
-
-| Key | Action |
-| --- | --- |
-| `h` / `←` | move cursor left |
-| `l` / `→` | move cursor right |
-| `w` | jump to start of next word |
-| `b` | jump to start of previous word |
-| `e` | jump to end of current word |
-| `x` | delete character under cursor |
-| `dw` | delete to start of next word |
-| `cw` | delete to start of next word and enter Insert mode |
-| `i` | enter Insert mode before cursor |
-| `a` | enter Insert mode after cursor |
-| `A` | enter Insert mode at end of line |
-| `Esc` (in Insert) | return to Normal mode |
-| `Esc` (in Normal) | cancel and close |
-| `Enter` (in Insert and Normal) | save |
-
-### Filtering, sort, view
-
-| Key | Action |
-| --- | --- |
-| `/` | search tasks |
-| `fp` | filter by project (`j` / `k` cycles, `Esc` clears) |
-| `fc` | filter by context (`j` / `k` cycles, `Esc` clears) |
-| `ff` | pick a saved search (`j` / `k` cycles, `Enter` keeps, `Esc` reverts) |
-| `fs` | save the active `/`-search as a named filter |
-| `S` | cycle sort: due date → file order → priority |
-| `v` | enter visual / multi-select; `space` toggles a row |
-| `x` / `dd` (in visual) | bulk-complete / bulk-delete the selection |
-| `l` | list (default) view |
-| `a` | toggle archive view for all archived completed tasks |
-| `A` | archive completed tasks → `done.txt` |
-| `H` | toggle completed tasks in the main list: TODAY copy plus recent DONE section |
-
-Completed tasks remain visible in the DONE section for ten days after their
-completion date; older completed tasks are hidden from the main list and belong
-in the archive view.
-
-### Project Big Picture and timeline
-
-Click a project in the left sidebar, or select it with `fp` and press `Enter`,
-to open its full dashboard. It shows the Big Picture goal, project dates,
-parallel lanes, milestones, and dotted dependency paths. All controls also
-have mouse targets.
-
-| Key | Action |
-| --- | --- |
-| `j` / `k` | select the next / previous timeline node |
-| `g` / `S` / `t` | edit the goal / project start / project target |
-| `n` | add a timeline node |
-| `e` / `Enter` | edit the selected node title |
-| `s` / `d` | edit the selected node start / end date |
-| `<` / `>` | make the node parallel / chain it after the prior node |
-| `a` / `x` | accept / dismiss an AI-suggested node |
-| `A` / `X` | accept / dismiss an AI-suggested project |
-
-### Layout & theme
-
-| Key | Action |
-| --- | --- |
-| `[` | toggle filter sidebar |
-| `]` | toggle detail sidebar |
-| `T` | open theme picker |
-| `D` | cycle density: compact → comfortable → cozy |
-| `L` | toggle line numbers |
-
-### System
-
-| Key | Action |
-| --- | --- |
-| `:` / `Ctrl-P` | command palette |
-| `s` | share capture QR (phone PWA) |
-| `C` | sync Google Calendar |
-| `V` | sync static tasks website |
-| `\` | toggle terminal mouse capture; off allows native drag-to-select |
-| `?` | help overlay |
-| `,` | settings overlay |
-| `q` | quit |
-
-Two-key chord prompts (`gg`, `dd`, `yy`, `yb`, `fp`, `fc`, `ff`, `fs`) show
-a `g…` / `d…` / `y…` / `f…` indicator in the status-bar mode chip while the
-leader is armed; the window is 600 ms.
-
-Copy uses the OSC 52 terminal escape, so it works locally and over SSH on
-any terminal that supports it (kitty, alacritty, wezterm, iTerm2, foot,
-modern xterm; tmux when `set -g set-clipboard on`). Older terminals will
-silently ignore the keystroke.
-
-Native terminal drag-to-select is enabled by default so you can select visible
-text with the mouse and copy it into other apps. Press `\` inside tuxedo to
-toggle terminal mouse capture on or off; capture on enables tuxedo click/scroll
-handling, while capture off returns drag selection to the terminal. Launch with
-`TUXEDO_MOUSE_CAPTURE=1` if you want capture on at startup.
-
-## todo.txt format
-
-Standard [todo.txt](https://github.com/todotxt/todo.txt) lines:
-
-```
-(A) 2026-04-28 Call dentist @phone +health due:2026-05-08
-```
-
-- `(A)` / `(1)` / `(P)` / `(W)` — priority, `1` through `9` or `A` through `Z`; `P` marks pending and `W` marks waiting, sorting below no-due tasks as `PENDING` then `WAITING` in due sort
-- `2026-04-28` — creation date in ISO 8601
-- `+project` — project tag
-- `@context` — context tag
-- `key:value` — extension; values with spaces can use safe quoted form such as
-  `note:"projects/Clinical Plan.md"`. `due:YYYY-MM-DD` is recognized for sort and
-  due-bucket grouping in the list view, and `l:15m` / `l:1h` records task
-  length for calendar scheduling. Missing or malformed `l:` values default
-  to 30 minutes. Keys you'd rather not see can be hidden from the rows via
-  [`hide_keys`](#hiding-keyvalue-tags)
-- `rec:[+]N{d,b,w,m,y}` — recurrence; on completion (`x`), tuxedo inserts
-  a fresh copy of the task with `due:` advanced by `N` days, business
-  days (Mon–Fri), weeks, months, or years. The `+` prefix means
-  *strict* recurrence anchored to the previous due date (e.g.
-  `rec:+1m` for monthly rent on the 15th); without it, the new due is
-  computed from the completion date (e.g. `rec:1w` for "water plants
-  one week after I last did").
-
-Completed tasks are prefixed with `x ` and a completion date:
-
-```
-x 2026-05-05 2026-05-01 Submit expense report +work
-```
-
-Recurring example:
-
-```
-2026-05-09 Pay rent due:2026-05-15 rec:+1m
-```
-
-Pressing `x` on the line above marks the original complete *and* inserts
-`2026-05-09 Pay rent due:2026-06-15 rec:+1m`. `u` undoes both at once.
-
-## Natural-language add
-
-Press `n` to open the add prompt. Type the task in plain English. When the
-buffer contains recognized phrases (dates, weekdays, recurrence, project /
-context names, priority), pressing Enter rewrites the draft into canonical
-todo.txt — review or tweak it, then Enter again to save.
-
-| What you type | What lands in the draft |
-| --- | --- |
-| `Pay rent monthly on the first of the month, show the todo 3 days before the due date. It's part of project home and context bank` | `Pay rent +home @bank due:2026-06-01 rec:+1m t:-3d` |
-| `Buy milk tomorrow` | `Buy milk due:2026-05-12` |
-| `Call mom every week starting Friday for project family` | `Call mom +family due:2026-05-15 rec:+1w` |
-| `Submit timesheet every other friday show 1 day before` | `Submit timesheet due:2026-05-15 rec:+2w t:-1d` |
-| `Daily standup high priority` | `(A) standup rec:+1d` |
-| `Annual review April 15 +work @office` | `Annual review +work @office due:2027-04-15` |
-
-Recognized vocabulary:
-
-- **Dates** — `today`, `tonight`, `tomorrow`, `yesterday`, weekdays (`monday` / `mon` …), months (`april 15`, `15th of april`), `in 3 days`, `the first of the month`, ISO `2026-05-15`.
-- **Recurrence** — `daily`, `weekly`, `biweekly`, `monthly`, `yearly`, `annually`, `every monday`, `every 2 weeks`, `every other friday`, `every business day`.
-- **Threshold** — `show 3 days before due`, `2 weeks before due`.
-- **Projects / contexts** — prose form `project home` and `context bank`, or the standard `+home` / `@bank` sigils.
-- **Priority** — `priority 1` through `priority 9`, `high priority` → A, `medium priority` → B, `low priority` → C, `priority A`, or the word `waiting` → W.
-
-Parsing is rule-based and runs locally — no network calls, no API key. If
-the buffer already contains a `due:`, `rec:`, or `t:` token, tuxedo assumes
-you've typed canonical form and saves it directly on the first Enter.
-
-## AI-supervised projects
-
-tuxedo can use GPT-5.6 Terra to maintain the `+project` taxonomy. Enable it in
-`~/.config/tuxedo/config.toml` and expose the API key to the tuxedo process:
-
-```toml
-ai_project = true
-ai_project_model = gpt-5.6-terra
-ai_project_allow_new = false
-# Optional: organizations, durable initiatives, and naming guidance.
-ai_project_context = Prefer concrete initiatives over generic catch-all projects
-```
-
-```sh
-export OPENAI_API_KEY=...
-```
-
-Once enabled:
-
-- New projectless tasks created in the TUI, by `tuxedo add`, or through phone
-  capture are classified automatically without blocking the TUI.
-- Existing accepted project names are preferred. Keep
-  `ai_project_allow_new = false` for supervised taxonomy changes: task capture
-  may assign accepted projects automatically, while new projects remain reviewable
-  proposals in the project dashboard.
-- Any explicit `+project` is authoritative. AI never replaces or adds to it,
-  including when a classification finishes after a manual edit.
-- Use `:` and choose **AI organize projectless tasks** to send the whole live
-  projectless backlog as one taxonomy problem. Related tasks therefore share
-  newly-created projects instead of receiving independently invented labels.
-  The resulting changes use one file write and one `u` undo snapshot.
-- Use **AI refresh project portfolio** from the same palette to have Terra
-  review live tasks, accepted plans, and the stored short integration
-  summaries. It runs in the background and stages only private suggestions.
-
-The CLI offers the same backlog workflow with separate preview and apply commands:
-
-```sh
-tuxedo projects-ai plan     # preview task → project assignments
-tuxedo projects-ai apply    # request a coherent plan, back up todo.txt, apply it
-tuxedo projects-ai refresh  # stage missing projects/subtasks in todo.projects.json
-```
-
-Task assignment sends only projectless task bodies, their `@context` tags, and
-accepted project names. Portfolio refresh sends the live task schedule and the
-short source syntheses described below. All requests set `store: false`; API
-keys are read only from `OPENAI_API_KEY` and are never written to tuxedo's
-config.
-
-`refresh` reasons over live tasks, the private `todo.projects.json` catalog,
-and its short evidence summaries. An optional context bundle can add current
-Notion, Drive, Gmail, or Calendar syntheses without embedding raw documents:
-
-```json
-{
-  "generated_at": "2026-07-17T12:00:00+09:00",
-  "sources": [{
-    "id": "calendar-next-month",
-    "provider": "google_calendar",
-    "account": "you@example.com",
-    "title": "Next-month constraints",
-    "summary": "Travel August 1–11; schedule deep work around it."
-  }]
-}
-```
-
-New projects and missing timeline nodes are saved as suggestions, never
-published or materialized as tasks automatically. Accept or dismiss them in
-the TUI project dashboard or the token-gated local web workspace. Accepted
-catalog-only projects immediately become valid targets for future task
-classification.
-
-## Phone capture
-
-Press `s` to start a tiny capture server on your machine's LAN address and
-display a QR code for it. Scan it from your phone — any modern browser — to
-get a minimal PWA you can install to your home screen. Type a task, tap
-Add, and within a tick it shows up in your task list. The same token-gated PWA
-has a Projects workspace for Big Picture and timeline editing on desktop or
-mobile.
-
-Captures never touch `todo.txt` directly. They land in a sibling
-`inbox.txt`, which tuxedo drains on every external-change poll: each line
-is run through the same natural-language pipeline as the `n` add prompt,
-given a creation date if missing, and merged into `todo.txt` as a single
-undoable batch (`u` rolls back the whole drain at once).
-
-That makes `inbox.txt` a general capture endpoint, not just a PWA backend.
-Anything that can append a line works as a producer:
-
-```sh
-echo "Refill prescription tomorrow" >> ~/notes/inbox.txt
-echo "Call dentist due:2026-06-01" >> ~/notes/inbox.txt
-```
-
-Shell aliases, iOS Shortcuts writing to a synced folder, cron jobs,
-email-to-file gateways — pick your producer. As long as it appends a line
-to the sibling `inbox.txt`, tuxedo picks it up.
-
-The server:
-
-- Binds on first `s` press and stays up for the rest of the session.
-  Subsequent `s` presses just re-show the QR; any key dismisses the
-  overlay.
-- Listens on `0.0.0.0:<port>` so phones on the same WiFi can reach it.
-  The port is OS-assigned on first use and persisted to `config.toml` so
-  phone bookmarks survive across sessions.
-- Gates every protected route on a 64-character hex token baked into the
-  URL path. The token is generated once, persisted to `config.toml`, and
-  compared in constant time.
-- Speaks plain HTTP — **trusted networks only.** On a shared or public
-  WiFi anyone passive-sniffing can recover the token. To rotate, delete
-  `share_token` from `config.toml` and press `s` again.
-
-Drains from tuxedo-managed producers are crash-safe: the capture server
-holds the same advisory lock as the TUI's rename-and-merge, and any
-staging file left over from an interrupted drain is replayed on the
-next session. Plain shell appends are useful for lightweight capture,
-but they do not take that lock; use the capture server or the same lock
-if a producer must be serialized with the TUI drain.
-
-## Configuration
-
-Persisted to `${XDG_CONFIG_HOME:-$HOME/.config}/tuxedo/config.toml`. Cycling
-theme, density, or sort, and toggling sidebars / line-numbers / today-done
-visibility all update the file. Unknown keys are ignored, so older binaries
-don't break on newer files.
-
-Edits to `config.toml` hot-reload while the TUI is running. Symlinked config
-files remain symlinks when tuxedo saves preferences.
-
-The calendar and `THIS WEEK` / `NEXT WEEK` due buckets default to Sunday-led
-weeks. Set `week_start = monday` to use Monday-led weeks, or invoke **cycle
-week start** from the command palette (`:`) to switch and persist it.
-
-Two additional keys, `share_token` and `share_port`, are written by the
-[phone capture](#phone-capture) server on first use. Treat `share_token`
-as a secret — anyone who has the value and LAN reach can append to your
-inbox. Delete the key from `config.toml` to rotate it on the next `s`
-press.
-
-Saved searches (created with `fs`) are written one per line as
-`filter.<name> = <query>`, where `<query>` is the `/` task-search query. Search
-terms are case-insensitive contiguous matches. They round-trip as plain text,
-so you can add, rename, or delete them by editing `config.toml` directly; a
-repeated `filter.<name>` keeps the last value, and `<name>` may not contain `=`.
-
-### Task notes
-
-Relative `note:` paths resolve below `notes_dir`, then `$NOTES_DIR`, then
-`~/notes`. `O` creates a collision-safe Markdown file below
-`projects/tuxedo-tasks/`, links it to the task, and opens `$VISUAL` or
-`$EDITOR`; `o` opens only an existing link. Absolute paths, `..` traversal,
-symlink escapes, and overwrites are rejected.
-
-```toml
-notes_dir = ~/notes
-```
-
-### Hiding `key:value` tags
-
-Some `key:value` extensions are for machines, not eyes — e.g. a `uid:` you
-sync against. Add a comma-separated `hide_keys` line to `config.toml` and
-those keys' tokens are dropped from the task rows (list and archive views):
-
-```toml
-hide_keys = uid, sync
-```
-
-Matching is case-insensitive. Hiding is purely visual — the tags stay on
-disk untouched, still serialize, and still show in the detail pane's **RAW**
-section (a deliberate escape hatch). Searches still match hidden text; the
-hidden characters just aren't drawn.
+Tuxedo uses the Rust 2024 edition and a recent stable toolchain.
 
 ## Development
 
 ```sh
-mise run fmt      # cargo fmt --all
-mise run clippy   # cargo clippy --all-targets --locked -- -D warnings
-mise run test     # cargo test --locked
+cargo fmt --check
+cargo test
+cargo clippy --all-targets --all-features
+cargo run --example screenshots
 ```
 
-CI runs all three on every push and pull request. Tasks are also runnable as
-plain `cargo` commands if you don't use [mise](https://mise.jdx.dev/).
-
-## Acknowledgments
-
-- [todo.txt](http://todotxt.org/) by Gina Trapani — the format that makes a tool like this possible.
-- [ratatui](https://ratatui.rs/) and [crossterm](https://github.com/crossterm-rs/crossterm) — the rendering and terminal-input crates tuxedo is built on.
-
-## Roadmap
-
-Planned and in-flight work lives in [`todo.txt`](./todo.txt) — eat your own dog food.
-
-## Contributing
-
-Issues and pull requests are welcome. For larger changes, please open an
-issue first to discuss the approach. Run `mise run fmt clippy test` (or the
-plain cargo equivalents) before submitting.
+Screenshot SVGs are generated by [`examples/screenshots.rs`](examples/screenshots.rs).
+The demo is defined in [`docs/demo.tape`](docs/demo.tape).
 
 ## License
 
-Released under the [MIT License](https://opensource.org/licenses/MIT).
+[MIT](LICENSE)

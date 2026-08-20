@@ -3,9 +3,12 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::{
-    App, BuilderField, CalendarTarget, DraftOverlay, Mode, REC_UNIT_ORDER, TokenKind, WeekStart,
+    App, BuilderField, CalendarTarget, DraftOverlay, EditField, Mode, REC_UNIT_ORDER, TokenKind,
+    WeekStart,
 };
 use crate::recurrence::RecUnit;
 use crate::theme::Theme;
@@ -17,7 +20,6 @@ pub(crate) enum SegmentKind {
     Plain,
     Priority(char),
     Date,
-    Project,
     Context,
     Due,
     KeyValue,
@@ -26,6 +28,9 @@ pub(crate) enum SegmentKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogHit {
     DraftCursor(usize),
+    EditTaskCursor(usize),
+    EditNotesCursor(usize),
+    AddAlreadyDone,
     Autocomplete(usize),
     Slash(usize),
     CalendarDay(chrono::NaiveDate),
@@ -42,6 +47,23 @@ pub enum DialogHit {
     RecurrenceAccept,
     RecurrenceCancel,
     Priority(u8),
+}
+
+pub(crate) const INPUT_PREFIX_W: u16 = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WrappedDraftLine {
+    range: std::ops::Range<usize>,
+    width: u16,
+    cursor_at_end: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DraftGlyph {
+    start: usize,
+    end: usize,
+    width: u16,
+    whitespace: bool,
 }
 
 /// Walk a draft and tag each byte range with what it represents in the
@@ -151,9 +173,6 @@ fn match_date(bytes: &[u8], i: usize) -> Option<usize> {
 }
 
 fn classify_word(w: &str) -> SegmentKind {
-    if w.starts_with('+') && w.len() > 1 {
-        return SegmentKind::Project;
-    }
     if w.starts_with('@') && w.len() > 1 {
         return SegmentKind::Context;
     }
@@ -180,12 +199,11 @@ fn is_kv_key(k: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Syntax-highlighted draft with cursor inversion. Walks `classify_draft`
-/// and emits one styled span per segment, splitting whichever segment
-/// contains the cursor so its glyph stays readable with swapped fg/bg.
-pub(crate) fn highlighted_draft_spans<'a>(
+fn highlighted_draft_range_spans<'a>(
     draft: &'a str,
     cursor: usize,
+    visible: std::ops::Range<usize>,
+    cursor_at_end: bool,
     theme: &Theme,
 ) -> Vec<Span<'a>> {
     let segments = classify_draft(draft);
@@ -193,12 +211,17 @@ pub(crate) fn highlighted_draft_spans<'a>(
     let mut out: Vec<Span<'a>> = Vec::new();
 
     for (range, kind) in segments {
+        let start = range.start.max(visible.start);
+        let end = range.end.min(visible.end);
+        if start >= end {
+            continue;
+        }
         let style = segment_style(kind, theme);
-        if cursor >= range.start && cursor < range.end {
-            let before = &draft[range.start..cursor];
-            let next = next_boundary(draft, cursor);
+        if cursor >= start && cursor < end {
+            let before = &draft[start..cursor];
+            let next = next_boundary(draft, cursor).min(end);
             let cursor_char = &draft[cursor..next];
-            let after = &draft[next..range.end];
+            let after = &draft[next..end];
             if !before.is_empty() {
                 out.push(Span::styled(before, style));
             }
@@ -210,11 +233,11 @@ pub(crate) fn highlighted_draft_spans<'a>(
                 out.push(Span::styled(after, style));
             }
         } else {
-            out.push(Span::styled(&draft[range.start..range.end], style));
+            out.push(Span::styled(&draft[start..end], style));
         }
     }
 
-    if cursor == draft.len() {
+    if cursor_at_end {
         out.push(Span::styled("█", Style::default().fg(theme.fg)));
     }
     out
@@ -225,7 +248,6 @@ fn segment_style(kind: SegmentKind, theme: &Theme) -> Style {
         SegmentKind::Plain => (theme.fg, false),
         SegmentKind::Priority(p) => (theme.priority_color(p), true),
         SegmentKind::Date => (theme.dim, false),
-        SegmentKind::Project => (theme.project, false),
         SegmentKind::Context => (theme.context, false),
         SegmentKind::Due => (theme.due, false),
         SegmentKind::KeyValue => (theme.dim, false),
@@ -245,6 +267,289 @@ fn next_boundary(s: &str, i: usize) -> usize {
         j += 1;
     }
     j
+}
+
+/// Wrap a single-line task draft without losing any source characters.
+/// Whitespace stays at the end of the preceding row, words move together
+/// whenever they fit, and a word wider than the field falls back to a hard
+/// grapheme-boundary wrap. Keeping byte ranges contiguous makes mouse clicks
+/// on any visual row map exactly back into the editable string.
+fn wrapped_draft_lines(draft: &str, cursor: usize, width: u16) -> Vec<WrappedDraftLine> {
+    let width = width.max(1);
+    let glyphs: Vec<DraftGlyph> = draft
+        .grapheme_indices(true)
+        .map(|(start, symbol)| DraftGlyph {
+            start,
+            end: start + symbol.len(),
+            width: UnicodeWidthStr::width(symbol).min(usize::from(u16::MAX)) as u16,
+            whitespace: symbol == "\u{200b}"
+                || (symbol != "\u{00a0}" && symbol.chars().all(char::is_whitespace)),
+        })
+        .collect();
+
+    let mut lines = Vec::new();
+    let mut line_start = 0usize;
+    while line_start < glyphs.len() {
+        let mut line_width = 0u16;
+        let mut last_whitespace_end = None;
+        let mut i = line_start;
+        let mut emitted = false;
+
+        while i < glyphs.len() {
+            let glyph = glyphs[i];
+            if line_width.saturating_add(glyph.width) <= width
+                || (line_width == 0 && glyph.width == 0)
+            {
+                line_width = line_width.saturating_add(glyph.width);
+                if glyph.whitespace {
+                    last_whitespace_end = Some(i + 1);
+                }
+                i += 1;
+                continue;
+            }
+
+            let line_end = last_whitespace_end
+                .filter(|end| *end > line_start)
+                .unwrap_or_else(|| i.max(line_start + 1));
+            lines.push(wrapped_line_from_glyphs(&glyphs, line_start, line_end));
+            line_start = line_end;
+            emitted = true;
+            break;
+        }
+
+        if !emitted {
+            lines.push(wrapped_line_from_glyphs(&glyphs, line_start, glyphs.len()));
+            break;
+        }
+    }
+
+    if lines.is_empty() {
+        lines.push(WrappedDraftLine {
+            range: 0..0,
+            width: 0,
+            cursor_at_end: false,
+        });
+    }
+
+    if cursor.min(draft.len()) == draft.len() {
+        let last = lines.last_mut().expect("at least one draft line");
+        if last.width.saturating_add(1) <= width {
+            last.width = last.width.saturating_add(1);
+            last.cursor_at_end = true;
+        } else {
+            lines.push(WrappedDraftLine {
+                range: draft.len()..draft.len(),
+                width: 1,
+                cursor_at_end: true,
+            });
+        }
+    }
+
+    lines
+}
+
+fn wrapped_line_from_glyphs(glyphs: &[DraftGlyph], start: usize, end: usize) -> WrappedDraftLine {
+    let range_start = glyphs[start].start;
+    let range_end = glyphs[end - 1].end;
+    let width = glyphs[start..end]
+        .iter()
+        .fold(0u16, |sum, glyph| sum.saturating_add(glyph.width));
+    WrappedDraftLine {
+        range: range_start..range_end,
+        width,
+        cursor_at_end: false,
+    }
+}
+
+pub(crate) fn edit_input_line_count(draft: &str, cursor: usize, width: u16) -> u16 {
+    wrapped_draft_lines(draft, cursor, width)
+        .len()
+        .min(usize::from(u16::MAX)) as u16
+}
+
+/// Full outer height needed for an uncropped Add/Edit Task form.
+pub(crate) fn edit_dialog_height(app: &App, width: u16) -> u16 {
+    let task_rows = edit_input_line_count(app.draft.text(), app.draft.cursor(), width);
+    let notes_rows =
+        edit_input_line_count(app.edit_notes().text(), app.edit_notes().cursor(), width);
+    let fixed_rows = if app.selection.editing().is_some() {
+        7
+    } else {
+        10
+    };
+    task_rows
+        .saturating_add(notes_rows)
+        .saturating_add(fixed_rows)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EditAreas {
+    task_label: Rect,
+    task_input: Rect,
+    preview: Option<Rect>,
+    notes_label: Rect,
+    notes_input: Rect,
+    already_done: Option<Rect>,
+    hint: Rect,
+}
+
+fn edit_areas(inner: Rect, app: &App) -> EditAreas {
+    let content_width = inner.width.saturating_sub(INPUT_PREFIX_W);
+    let task_desired = edit_input_line_count(app.draft.text(), app.draft.cursor(), content_width);
+    let notes_desired = edit_input_line_count(
+        app.edit_notes().text(),
+        app.edit_notes().cursor(),
+        content_width,
+    );
+    let editing = app.selection.editing().is_some();
+    // The edit form has two labels, two spacers, and a hint. The add form
+    // also includes a parse preview, Already done checkbox, and one spacer.
+    let fixed_rows = if editing { 5 } else { 8 };
+    let available = inner.height.saturating_sub(fixed_rows).max(2);
+    let (task_rows, notes_rows) =
+        allocate_edit_rows(task_desired, notes_desired, available, app.edit_field());
+    if editing {
+        let [
+            task_label,
+            task_input,
+            _gap1,
+            notes_label,
+            notes_input,
+            _gap2,
+            hint,
+        ] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(task_rows),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(notes_rows),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        EditAreas {
+            task_label,
+            task_input,
+            preview: None,
+            notes_label,
+            notes_input,
+            already_done: None,
+            hint,
+        }
+    } else {
+        let [
+            task_label,
+            task_input,
+            preview,
+            _gap1,
+            notes_label,
+            notes_input,
+            _gap2,
+            already_done,
+            _gap3,
+            hint,
+        ] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(task_rows),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(notes_rows),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        EditAreas {
+            task_label,
+            task_input,
+            preview: Some(preview),
+            notes_label,
+            notes_input,
+            already_done: Some(already_done),
+            hint,
+        }
+    }
+}
+
+fn allocate_edit_rows(
+    task_desired: u16,
+    notes_desired: u16,
+    available: u16,
+    active: EditField,
+) -> (u16, u16) {
+    let mut task = 1;
+    let mut notes = 1;
+    let mut remaining = available.saturating_sub(2);
+    while remaining > 0 {
+        let task_needs = task < task_desired;
+        let notes_needs = notes < notes_desired;
+        if !task_needs && !notes_needs {
+            break;
+        }
+        let grow_task = match active {
+            EditField::Task => task_needs || !notes_needs,
+            EditField::Notes => !notes_needs && task_needs,
+            EditField::AlreadyDone => task_needs || !notes_needs,
+        };
+        if grow_task {
+            task = task.saturating_add(1);
+        } else {
+            notes = notes.saturating_add(1);
+        }
+        remaining -= 1;
+    }
+    (task, notes)
+}
+
+fn wrapped_cursor_row(lines: &[WrappedDraftLine], draft: &str, cursor: usize) -> usize {
+    let cursor = cursor.min(draft.len());
+    if cursor == draft.len() {
+        return lines
+            .iter()
+            .position(|line| line.cursor_at_end)
+            .unwrap_or_else(|| lines.len().saturating_sub(1));
+    }
+    lines
+        .iter()
+        .position(|line| cursor >= line.range.start && cursor < line.range.end)
+        .unwrap_or_default()
+}
+
+fn byte_for_wrapped_position(draft: &str, line: &WrappedDraftLine, display_col: usize) -> usize {
+    let mut used = 0usize;
+    for (offset, symbol) in draft[line.range.clone()].grapheme_indices(true) {
+        let glyph_width = UnicodeWidthStr::width(symbol);
+        if glyph_width > 0 && display_col < used.saturating_add(glyph_width) {
+            return line.range.start + offset;
+        }
+        used = used.saturating_add(glyph_width);
+    }
+    line.range.end
+}
+
+fn highlighted_wrapped_draft_lines<'a>(
+    draft: &'a str,
+    cursor: usize,
+    width: u16,
+    theme: &Theme,
+) -> (Vec<Line<'a>>, Vec<WrappedDraftLine>) {
+    let layout = wrapped_draft_lines(draft, cursor, width);
+    let rendered = layout
+        .iter()
+        .map(|line| {
+            Line::from(highlighted_draft_range_spans(
+                draft,
+                cursor,
+                line.range.clone(),
+                line.cursor_at_end,
+                theme,
+            ))
+            .style(Style::default().bg(theme.panel))
+        })
+        .collect();
+    (rendered, layout)
 }
 
 /// Render `draft` with the insertion point highlighted at byte offset `cursor`.
@@ -281,6 +586,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme();
     let title = if app.selection.editing().is_some() {
         " EDIT TASK "
+    } else if app.draft_parent().is_some() {
+        " ADD SUB-TASK "
     } else {
         " ADD TASK "
     };
@@ -297,75 +604,193 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let [_p1, input_area, preview_area, _p2, hint_area, _p3] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas(inner);
+    render_edit_fields(frame, inner, app);
+}
 
-    // Split the input row into a fixed prefix ("  › ") and a scrollable
-    // content area. Without this, long drafts get clipped at the dialog's
-    // right edge — including the cursor itself, so the user can't see what
-    // they're typing. The prefix never scrolls; the content paragraph offsets
-    // horizontally to keep the cursor onscreen.
-    const PREFIX_W: u16 = 4;
-    let [prefix_area, content_area] =
-        Layout::horizontal([Constraint::Length(PREFIX_W), Constraint::Min(0)]).areas(input_area);
-
-    let prefix_line = Line::from(vec![
+fn render_edit_fields(frame: &mut Frame, inner: Rect, app: &App) {
+    let theme = app.theme();
+    let areas = edit_areas(inner, app);
+    render_edit_label(
+        frame,
+        areas.task_label,
+        "TASK",
+        app.edit_field() == EditField::Task,
+        theme,
+    );
+    render_edit_field(
+        frame,
+        areas.task_input,
+        app.draft.text(),
+        app.draft.cursor(),
+        app.edit_field() == EditField::Task,
+        true,
+        theme,
+    );
+    if let Some(preview_area) = areas.preview {
+        frame.render_widget(
+            Paragraph::new(preview_line(app)).style(Style::default().bg(theme.panel)),
+            preview_area,
+        );
+    }
+    render_edit_label(
+        frame,
+        areas.notes_label,
+        "NOTES",
+        app.edit_field() == EditField::Notes,
+        theme,
+    );
+    render_edit_field(
+        frame,
+        areas.notes_input,
+        app.edit_notes().text(),
+        app.edit_notes().cursor(),
+        app.edit_field() == EditField::Notes,
+        false,
+        theme,
+    );
+    if let Some(done_area) = areas.already_done {
+        render_already_done(frame, done_area, app, theme);
+    }
+    let action = if app.edit_field() == EditField::AlreadyDone {
+        " toggle · "
+    } else {
+        " save · "
+    };
+    let hint = Line::from(vec![
         Span::raw("  "),
-        Span::styled(
-            "› ",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled("Tab", Style::default().fg(theme.accent)),
+        Span::styled(" field · ", Style::default().fg(theme.dim)),
+        Span::styled("Enter", Style::default().fg(theme.accent)),
+        Span::styled(action, Style::default().fg(theme.dim)),
+        Span::styled("Esc", Style::default().fg(theme.accent)),
+        Span::styled(" cancel", Style::default().fg(theme.dim)),
     ])
     .style(Style::default().bg(theme.panel));
+    frame.render_widget(Paragraph::new(hint), areas.hint);
+}
+
+fn render_already_done(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let active = app.edit_field() == EditField::AlreadyDone;
+    let checked = app.add_already_done();
+    let marker_style = Style::default()
+        .fg(if active { theme.accent } else { theme.dim })
+        .bg(theme.panel);
+    let control_style = Style::default()
+        .fg(if checked { theme.fg } else { theme.dim })
+        .bg(theme.panel)
+        .add_modifier(if checked {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        });
+    let marker = if active { "  › " } else { "    " };
+    let checkbox = if checked { "[x] " } else { "[ ] " };
     frame.render_widget(
-        Paragraph::new(prefix_line).style(Style::default().bg(theme.panel)),
+        Paragraph::new(Line::from(vec![
+            Span::styled(marker, marker_style),
+            Span::styled(checkbox, control_style),
+            Span::styled("Already done?", control_style),
+        ]))
+        .style(Style::default().bg(theme.panel)),
+        area,
+    );
+}
+
+fn render_edit_label(frame: &mut Frame, area: Rect, label: &str, active: bool, theme: &Theme) {
+    let marker = if active { "  ● " } else { "    " };
+    let style = if active {
+        Style::default()
+            .fg(theme.accent)
+            .bg(theme.panel)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.dim).bg(theme.panel)
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(marker, style),
+            Span::styled(label.to_string(), style),
+        ])),
+        area,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_edit_field(
+    frame: &mut Frame,
+    area: Rect,
+    draft: &str,
+    cursor: usize,
+    active: bool,
+    syntax: bool,
+    theme: &Theme,
+) {
+    let [prefix_area, content_area] =
+        Layout::horizontal([Constraint::Length(INPUT_PREFIX_W), Constraint::Min(0)]).areas(area);
+    let arrow_style = Style::default()
+        .fg(if active { theme.accent } else { theme.dim })
+        .bg(theme.panel)
+        .add_modifier(if active {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        });
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::raw("  "),
+            Span::styled("› ", arrow_style),
+        ]))
+        .style(Style::default().bg(theme.panel)),
         prefix_area,
     );
 
-    let content_line = Line::from(highlighted_draft_spans(
-        app.draft.text(),
-        app.draft.cursor(),
-        theme,
-    ))
-    .style(Style::default().bg(theme.panel));
-    let cursor = app.draft.cursor().min(app.draft.text().len());
-    let cursor_col = app.draft.text()[..cursor].chars().count();
-    let avail = content_area.width as usize;
-    // Pin the cursor to the rightmost visible column whenever it would
-    // otherwise overflow. Stateless: when the cursor moves left of the
-    // viewport, scroll naturally drops back to 0.
-    let scroll_x = if avail == 0 {
-        0
+    let layout = wrapped_draft_lines(draft, cursor, content_area.width);
+    let lines = if active && syntax {
+        highlighted_wrapped_draft_lines(draft, cursor, content_area.width, theme).0
     } else {
-        cursor_col.saturating_sub(avail.saturating_sub(1)) as u16
+        plain_wrapped_draft_lines(draft, cursor, active, &layout, theme)
+    };
+    let cursor_row = wrapped_cursor_row(&layout, draft, cursor);
+    let scroll_y = if active {
+        cursor_row.saturating_sub(usize::from(content_area.height.saturating_sub(1)))
+    } else {
+        0
     };
     frame.render_widget(
-        Paragraph::new(content_line)
+        Paragraph::new(lines)
             .style(Style::default().bg(theme.panel))
-            .scroll((0, scroll_x)),
+            .scroll((scroll_y.min(usize::from(u16::MAX)) as u16, 0)),
         content_area,
     );
+}
 
-    let preview = preview_line(app);
-    frame.render_widget(
-        Paragraph::new(preview).style(Style::default().bg(theme.panel)),
-        preview_area,
-    );
-
-    let hint = hint_line(theme);
-    frame.render_widget(
-        Paragraph::new(hint).style(Style::default().bg(theme.panel)),
-        hint_area,
-    );
+fn plain_wrapped_draft_lines<'a>(
+    draft: &'a str,
+    cursor: usize,
+    active: bool,
+    layout: &[WrappedDraftLine],
+    theme: &Theme,
+) -> Vec<Line<'a>> {
+    layout
+        .iter()
+        .map(|line| {
+            let slice = &draft[line.range.clone()];
+            let spans = if active
+                && cursor >= line.range.start
+                && (cursor < line.range.end || line.cursor_at_end)
+            {
+                draft_cursor_spans(
+                    slice,
+                    cursor.saturating_sub(line.range.start),
+                    theme.fg,
+                    theme.panel,
+                )
+            } else {
+                vec![Span::styled(slice, Style::default().fg(theme.fg))]
+            };
+            Line::from(spans).style(Style::default().bg(theme.panel))
+        })
+        .collect()
 }
 
 fn preview_line<'a>(app: &App) -> Line<'a> {
@@ -403,20 +828,9 @@ fn preview_line<'a>(app: &App) -> Line<'a> {
                         .add_modifier(Modifier::BOLD),
                 ));
             }
-            let np = t.projects.len();
             let nc = t.contexts.len();
-            if np + nc > 0 {
+            if nc > 0 {
                 spans.push(Span::styled("· ", Style::default().fg(theme.dim)));
-            }
-            if np > 0 {
-                spans.push(Span::styled(
-                    format!("{np} +"),
-                    Style::default().fg(theme.dim),
-                ));
-                spans.push(Span::styled(
-                    if np == 1 { "project " } else { "projects " },
-                    Style::default().fg(theme.project),
-                ));
             }
             if nc > 0 {
                 spans.push(Span::styled(
@@ -445,7 +859,6 @@ fn preview_line<'a>(app: &App) -> Line<'a> {
 pub fn render_prompt(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme();
     let (sigil, label) = match app.mode {
-        Mode::PromptProject => ("+", " ADD PROJECT "),
         Mode::PromptContext => ("@", " TOGGLE CONTEXT "),
         Mode::PromptSaveFilter => ("✦", " SAVE FILTER AS "),
         _ => return,
@@ -475,10 +888,10 @@ pub fn render_prompt(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled(
             sigil,
             Style::default()
-                .fg(if sigil == "+" {
-                    theme.project
-                } else {
+                .fg(if sigil == "@" {
                     theme.context
+                } else {
+                    theme.accent
                 })
                 .add_modifier(Modifier::BOLD),
         ),
@@ -508,7 +921,6 @@ pub fn format_hint_spans<'a>(theme: &Theme) -> Vec<Span<'a>> {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled("Buy milk ", Style::default().fg(theme.fg)),
-        Span::styled("+shop ", Style::default().fg(theme.project)),
         Span::styled("@home ", Style::default().fg(theme.context)),
         Span::styled("due:2026-05-12", Style::default().fg(theme.due)),
     ]
@@ -532,7 +944,6 @@ pub fn render_autocomplete(frame: &mut Frame, dlg: Rect, screen: Rect, app: &App
         None => return,
     };
     let (sigil, sigil_color) = match kind {
-        TokenKind::Project => ('+', theme.project),
         TokenKind::Context => ('@', theme.context),
     };
 
@@ -591,19 +1002,36 @@ pub fn render_autocomplete(frame: &mut Frame, dlg: Rect, screen: Rect, app: &App
 }
 
 pub fn hit_insert(dlg: Rect, screen: Rect, app: &App, x: u16, y: u16) -> Option<DialogHit> {
-    match app.draft.overlay() {
+    let overlay_hit = match app.draft.overlay() {
         Some(DraftOverlay::SlashMenu(_)) => hit_slash_menu(dlg, screen, app, x, y),
         Some(DraftOverlay::Calendar(_)) => hit_calendar(dlg, screen, app, x, y),
         Some(DraftOverlay::RecurrenceBuilder(_)) => hit_recurrence_builder(dlg, screen, app, x, y),
         Some(DraftOverlay::PriorityChooser(_)) => hit_priority_chooser(dlg, screen, x, y),
-        None => {
-            hit_autocomplete(dlg, screen, app, x, y).or_else(|| hit_insert_input(dlg, app, x, y))
-        }
-    }
+        None => hit_autocomplete(dlg, screen, app, x, y),
+    };
+    overlay_hit.or_else(|| hit_insert_input(dlg, app, x, y))
 }
 
 pub fn hit_prompt(dlg: Rect, screen: Rect, app: &App, x: u16, y: u16) -> Option<DialogHit> {
     hit_autocomplete(dlg, screen, app, x, y).or_else(|| hit_prompt_input(dlg, app, x, y))
+}
+
+/// Start byte of the rendered `due:<value>` token under a click in the
+/// existing-task editor. Returning the token identity rather than the exact
+/// character lets two clicks anywhere on the same token form a double-click,
+/// including when a narrow dialog hard-wraps the token across rows.
+pub fn hit_edit_due_token(dlg: Rect, app: &App, x: u16, y: u16) -> Option<usize> {
+    if app.selection.editing().is_none() || app.draft.overlay().is_some() {
+        return None;
+    }
+    let areas = edit_areas(inner_rect(dlg), app);
+    let byte =
+        hit_wrapped_edit_field(areas.task_input, app.draft.text(), app.draft.cursor(), x, y)?;
+    classify_draft(app.draft.text())
+        .into_iter()
+        .find_map(|(range, kind)| {
+            (kind == SegmentKind::Due && range.contains(&byte)).then_some(range.start)
+        })
 }
 
 fn hit_autocomplete(dlg: Rect, screen: Rect, app: &App, x: u16, y: u16) -> Option<DialogHit> {
@@ -627,33 +1055,43 @@ fn hit_autocomplete(dlg: Rect, screen: Rect, app: &App, x: u16, y: u16) -> Optio
 
 fn hit_insert_input(dlg: Rect, app: &App, x: u16, y: u16) -> Option<DialogHit> {
     let inner = inner_rect(dlg);
-    let [_p1, input_area, _preview_area, _p2, _hint_area, _p3] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas(inner);
+    let areas = edit_areas(inner, app);
+    if let Some(byte) =
+        hit_wrapped_edit_field(areas.task_input, app.draft.text(), app.draft.cursor(), x, y)
+    {
+        return Some(DialogHit::EditTaskCursor(byte));
+    }
+    if let Some(byte) = hit_wrapped_edit_field(
+        areas.notes_input,
+        app.edit_notes().text(),
+        app.edit_notes().cursor(),
+        x,
+        y,
+    ) {
+        return Some(DialogHit::EditNotesCursor(byte));
+    }
+    if areas
+        .already_done
+        .is_some_and(|area| crate::ui::contains(area, x, y))
+    {
+        return Some(DialogHit::AddAlreadyDone);
+    }
+    None
+}
+
+fn hit_wrapped_edit_field(area: Rect, draft: &str, cursor: usize, x: u16, y: u16) -> Option<usize> {
     let [_prefix_area, content_area] =
-        Layout::horizontal([Constraint::Length(4), Constraint::Min(0)]).areas(input_area);
+        Layout::horizontal([Constraint::Length(INPUT_PREFIX_W), Constraint::Min(0)]).areas(area);
     if !crate::ui::contains(content_area, x, y) {
         return None;
     }
-    let cursor = app.draft.cursor().min(app.draft.text().len());
-    let cursor_col = app.draft.text()[..cursor].chars().count();
-    let avail = content_area.width as usize;
-    let scroll_x = if avail == 0 {
-        0
-    } else {
-        cursor_col.saturating_sub(avail.saturating_sub(1))
-    };
-    let col = usize::from(x.saturating_sub(content_area.x)).saturating_add(scroll_x);
-    Some(DialogHit::DraftCursor(byte_for_char_col(
-        app.draft.text(),
-        col,
-    )))
+    let layout = wrapped_draft_lines(draft, cursor, content_area.width);
+    let cursor_row = wrapped_cursor_row(&layout, draft, cursor);
+    let scroll_y = cursor_row.saturating_sub(usize::from(content_area.height.saturating_sub(1)));
+    let visual_row = usize::from(y.saturating_sub(content_area.y)).saturating_add(scroll_y);
+    let line = layout.get(visual_row)?;
+    let col = usize::from(x.saturating_sub(content_area.x));
+    Some(byte_for_wrapped_position(draft, line, col))
 }
 
 fn hit_prompt_input(dlg: Rect, app: &App, x: u16, y: u16) -> Option<DialogHit> {
@@ -848,7 +1286,7 @@ fn hit_recurrence_builder(dlg: Rect, screen: Rect, app: &App, x: u16, y: u16) ->
                 RecUnit::Week => "week",
                 RecUnit::Month => "month",
                 RecUnit::Year => "year",
-                RecUnit::BusinessDay => "business",
+                RecUnit::BusinessDay => "weekday",
             };
             let width = label.chars().count() as u16 + 2;
             if rel_x >= cursor && rel_x < cursor.saturating_add(width) {
@@ -1210,8 +1648,9 @@ fn render_recurrence_builder(frame: &mut Frame, dlg: Rect, screen: Rect, app: &A
     let unit_focus = state.field == BuilderField::Unit;
     let mode_focus = state.field == BuilderField::Mode;
 
-    // every {N} day/business/week/month/year — single source of truth in
-    // REC_UNIT_ORDER so the cycle and render can't drift apart.
+    // every {N} day/weekday/week/month/year. A weekday means Mon-Fri; use a
+    // familiar label here while retaining todo.txt's standard `b` unit. The
+    // cycle and renderer share REC_UNIT_ORDER so they cannot drift apart.
     let mut every_spans: Vec<Span> = vec![
         Span::raw("  "),
         Span::styled("every ", Style::default().fg(theme.dim)),
@@ -1225,7 +1664,7 @@ fn render_recurrence_builder(frame: &mut Frame, dlg: Rect, screen: Rect, app: &A
             crate::recurrence::RecUnit::Week => "week",
             crate::recurrence::RecUnit::Month => "month",
             crate::recurrence::RecUnit::Year => "year",
-            crate::recurrence::RecUnit::BusinessDay => "business",
+            crate::recurrence::RecUnit::BusinessDay => "weekday",
         };
         let focused = unit_focus && sel;
         let style = if sel {
@@ -1530,28 +1969,19 @@ fn format_focused(d: chrono::NaiveDate) -> String {
     format!("{dow} {mon} {}", d.day())
 }
 
-fn hint_line<'a>(theme: &Theme) -> Line<'a> {
-    let mut spans = vec![
-        Span::raw("  "),
-        Span::styled("format: ", Style::default().fg(theme.dim)),
-    ];
-    spans.extend(format_hint_spans(theme));
-    Line::from(spans).style(Style::default().bg(theme.panel))
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
 
     use crate::app::{App, Mode, WeekStart};
     use crate::config::Config;
 
     /// Pull just the rows immediately below the centered Insert dialog where
-    /// the popup floats — avoids matching against the sidebar / status bar
-    /// content that contains the same project / context names.
+    /// the popup floats — avoids matching against sidebar context names.
     fn popup_region_text(buf: &Buffer) -> String {
         // Mirror the dialog placement in `ui::draw`: 8 rows tall, centered.
         // The popup begins at dlg.y + dlg.height and is up to 8 rows tall.
@@ -1633,17 +2063,6 @@ mod tests {
     }
 
     #[test]
-    fn classify_project_token() {
-        let s = "Hello +work";
-        let r = super::classify_draft(s);
-        let proj = r
-            .iter()
-            .find(|(_, k)| matches!(k, super::SegmentKind::Project))
-            .unwrap();
-        assert_eq!(&s[proj.0.clone()], "+work");
-    }
-
-    #[test]
     fn classify_context_token() {
         let s = "Hello @home";
         let r = super::classify_draft(s);
@@ -1713,15 +2132,14 @@ mod tests {
         assert!(matches!(plus.1, super::SegmentKind::Plain));
     }
 
-    /// Pull the dialog's interior rows (between the borders) — preview lives
-    /// on row 3 of the inner area in the current layout.
+    /// Pull the rendered screen text. Tests search for dialog-only labels and
+    /// values, so calculating a second copy of the dialog's dynamic height is
+    /// unnecessary and would make wrapping tests brittle.
     fn dialog_inner_text(buf: &Buffer) -> String {
         let rows = buf.area.height;
         let cols = buf.area.width;
-        let dlg_h: u16 = 9;
-        let dlg_y = (rows.saturating_sub(dlg_h)) / 2;
         let mut out = String::new();
-        for y in dlg_y..(dlg_y + dlg_h) {
+        for y in 0..rows {
             for x in 0..cols {
                 out.push_str(buf[(x, y)].symbol());
             }
@@ -1731,11 +2149,9 @@ mod tests {
     }
 
     #[test]
-    fn input_row_scrolls_to_keep_cursor_visible_for_long_draft() {
-        // A draft longer than the dialog's content area must scroll
-        // horizontally so the tail (where the cursor sits) stays visible —
-        // otherwise the user can't see what they're typing past the right
-        // edge.
+    fn add_task_wraps_to_keep_cursor_visible_for_long_draft() {
+        // Add and Edit share the wrapped Task field, so a long capture remains
+        // visible instead of being cut off at the right edge.
         let tail = "ZZSCROLLTAIL";
         let draft = format!("{}{}", "x".repeat(80), tail);
         let app = build_insert_app("plain\n", &draft);
@@ -1743,18 +2159,202 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| crate::ui::draw(f, &app)).unwrap();
         let buf = terminal.backend().buffer();
-        // Dialog is 8 rows tall, centered in a 30-row area; input lives on
-        // the second inner row (top border + 1 row padding + input).
-        let dlg_y = (30u16 - 8) / 2;
-        let input_y = dlg_y + 2;
-        let mut row = String::new();
-        for x in 0..80 {
-            row.push_str(buf[(x, input_y)].symbol());
+        let text = dialog_inner_text(buf);
+        assert!(
+            text.contains(tail),
+            "wrapped Task field should keep the cursor end ({tail}) visible:\n{text}"
+        );
+    }
+
+    #[test]
+    fn edit_task_wraps_words_into_contiguous_clickable_rows() {
+        let draft = "alpha beta gamma";
+        let lines = super::wrapped_draft_lines(draft, 0, 12);
+        let visible: Vec<&str> = lines
+            .iter()
+            .map(|line| &draft[line.range.clone()])
+            .collect();
+        assert_eq!(visible, ["alpha beta ", "gamma"]);
+        assert_eq!(
+            super::byte_for_wrapped_position(draft, &lines[1], 2),
+            draft.find("gamma").unwrap() + 2
+        );
+    }
+
+    #[test]
+    fn edit_task_dialog_grows_and_keeps_wrapped_tail_visible() {
+        let draft = "Revise the launch checklist with exact owners, deadlines, handoff criteria, dependency notes, and the final WRAPPEDTAIL marker";
+        let mut app = build_insert_app("plain\n", draft);
+        app.selection.enter_edit(0);
+        let screen = Rect::new(0, 0, 80, 30);
+        let areas = crate::ui::frame_areas(screen, &app);
+        let dlg = crate::ui::insert_dialog_rect(screen, areas.center, &app);
+        assert!(dlg.height > 8, "long edits should make the dialog taller");
+
+        let backend = TestBackend::new(screen.width, screen.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in dlg.y..dlg.y.saturating_add(dlg.height) {
+            for x in dlg.x..dlg.x.saturating_add(dlg.width) {
+                text.push_str(buf[(x, y)].symbol());
+            }
+            text.push('\n');
         }
         assert!(
-            row.contains(tail),
-            "input row should scroll so the cursor end ({tail}) stays visible:\n{row}"
+            text.contains("WRAPPEDTAIL"),
+            "the complete task tail should remain visible:\n{text}"
         );
+    }
+
+    #[test]
+    fn input_click_places_caret_on_wrapped_edit_row() {
+        let mut app = build_insert_app("plain\n", "alpha beta gamma");
+        app.selection.enter_edit(0);
+        let screen = Rect::new(0, 0, 40, 24);
+        let dlg = Rect::new(10, 7, 20, 10);
+
+        // A 20-column dialog leaves 14 columns after borders and the prompt.
+        // "gamma" wraps to row two; its third character is byte 13.
+        assert_eq!(
+            super::hit_insert(dlg, screen, &app, dlg.x + 7, dlg.y + 3),
+            Some(super::DialogHit::EditTaskCursor(13))
+        );
+    }
+
+    #[test]
+    fn due_token_hit_target_survives_hard_wrapping() {
+        let draft = "x due:2026-08-17 y";
+        let mut app = build_insert_app("plain\n", draft);
+        app.selection.enter_edit(0);
+        let dlg = Rect::new(10, 5, 16, 12);
+        let due_start = draft.find("due:").unwrap();
+        let hit_rows = (dlg.y..dlg.y.saturating_add(dlg.height))
+            .filter(|&y| {
+                (dlg.x..dlg.x.saturating_add(dlg.width))
+                    .any(|x| super::hit_edit_due_token(dlg, &app, x, y) == Some(due_start))
+            })
+            .collect::<Vec<_>>();
+
+        assert!(
+            hit_rows.len() >= 2,
+            "the narrow field should split the due token across clickable rows"
+        );
+    }
+
+    #[test]
+    fn notes_field_wraps_and_maps_clicks_to_its_own_caret() {
+        let mut app = build_insert_app(
+            concat!(
+                r#"plain notes:"alpha beta gamma delta epsilon zeta eta theta""#,
+                "\n"
+            ),
+            "plain",
+        );
+        assert!(app.begin_task_edit(0));
+        app.edit_set_field(crate::app::EditField::Notes);
+        let screen = Rect::new(0, 0, 60, 24);
+        let areas = crate::ui::frame_areas(screen, &app);
+        let dlg = crate::ui::insert_dialog_rect(screen, areas.center, &app);
+
+        let backend = TestBackend::new(screen.width, screen.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in dlg.y..dlg.y.saturating_add(dlg.height) {
+            for x in dlg.x..dlg.x.saturating_add(dlg.width) {
+                text.push_str(buf[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        assert!(text.contains("NOTES"), "{text}");
+        assert!(!text.contains("optional"), "{text}");
+        assert!(!text.contains("Optional details"), "{text}");
+        assert!(
+            text.contains("theta"),
+            "wrapped notes tail missing:\n{text}"
+        );
+
+        let inner = super::inner_rect(dlg);
+        let edit = super::edit_areas(inner, &app);
+        let click_x = edit.notes_input.x + super::INPUT_PREFIX_W + 2;
+        let click_y = edit.notes_input.y;
+        assert!(matches!(
+            super::hit_insert(dlg, screen, &app, click_x, click_y),
+            Some(super::DialogHit::EditNotesCursor(_))
+        ));
+    }
+
+    #[test]
+    fn add_form_exposes_clickable_notes_and_already_done_controls() {
+        let mut app = build_insert_app("plain\n", "Capture completed task @Paul");
+        let screen = Rect::new(0, 0, 100, 30);
+        let center = crate::ui::frame_areas(screen, &app).center;
+        let dlg = crate::ui::insert_dialog_rect(screen, center, &app);
+        let areas = super::edit_areas(super::inner_rect(dlg), &app);
+
+        assert!(matches!(
+            super::hit_insert(
+                dlg,
+                screen,
+                &app,
+                areas.notes_input.x + super::INPUT_PREFIX_W,
+                areas.notes_input.y,
+            ),
+            Some(super::DialogHit::EditNotesCursor(0))
+        ));
+        let done = areas.already_done.expect("add form checkbox");
+        assert_eq!(
+            super::hit_insert(dlg, screen, &app, done.x + 4, done.y),
+            Some(super::DialogHit::AddAlreadyDone)
+        );
+
+        let dim = app.theme().dim;
+        let fg = app.theme().fg;
+        let backend = TestBackend::new(screen.width, screen.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, &app)).unwrap();
+        let unchecked = terminal.backend().buffer();
+        assert_eq!(unchecked[(done.x + 4, done.y)].fg, dim);
+        let unchecked_text = (done.x..done.x.saturating_add(done.width))
+            .map(|x| unchecked[(x, done.y)].symbol())
+            .collect::<String>();
+        assert!(unchecked_text.contains("[ ] Already done?"));
+
+        app.toggle_add_already_done();
+        terminal.draw(|frame| crate::ui::draw(frame, &app)).unwrap();
+        let checked = terminal.backend().buffer();
+        assert_eq!(checked[(done.x + 4, done.y)].fg, fg);
+        let checked_text = (done.x..done.x.saturating_add(done.width))
+            .map(|x| checked[(x, done.y)].symbol())
+            .collect::<String>();
+        assert!(checked_text.contains("[x] Already done?"));
+    }
+
+    #[test]
+    fn input_click_places_caret_while_metadata_overlay_is_open() {
+        let mut app = build_insert_app("plain\n", "move caret here");
+        app.draft
+            .set_overlay(Some(crate::app::DraftOverlay::PriorityChooser(
+                crate::app::PriorityChooserState { selected: 0 },
+            )));
+        let screen = Rect::new(0, 0, 80, 30);
+        let center = crate::ui::frame_areas(screen, &app).center;
+        let dlg = crate::ui::insert_dialog_rect(screen, center, &app);
+        let areas = super::edit_areas(super::inner_rect(dlg), &app);
+
+        assert!(matches!(
+            super::hit_insert(
+                dlg,
+                screen,
+                &app,
+                areas.task_input.x + super::INPUT_PREFIX_W + 2,
+                areas.task_input.y,
+            ),
+            Some(super::DialogHit::EditTaskCursor(2))
+        ));
     }
 
     #[test]
@@ -1803,33 +2403,14 @@ mod tests {
     }
 
     #[test]
-    fn autocomplete_popup_renders_project_matches() {
-        let app = build_insert_app(
-            "(A) 2026-05-01 a +work\n(A) 2026-05-01 b +health\n",
-            "Foo +",
-        );
-        let backend = TestBackend::new(80, 30);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| crate::ui::draw(f, &app)).unwrap();
-        let popup = popup_region_text(terminal.backend().buffer());
-        assert!(
-            popup.contains("health"),
-            "expected 'health' in popup\n{popup}"
-        );
-        assert!(popup.contains("work"), "expected 'work' in popup\n{popup}");
-    }
-
-    #[test]
     fn autocomplete_popup_hidden_when_no_token() {
-        // A draft with no `+` / `@` token at the cursor should leave the
-        // popup region empty even if the corpus has projects.
-        let app = build_insert_app("(A) 2026-05-01 a +uniqueprojname\n", "plain text");
+        let app = build_insert_app("(A) 2026-05-01 a @uniquecontext\n", "plain text");
         let backend = TestBackend::new(80, 30);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| crate::ui::draw(f, &app)).unwrap();
         let popup = popup_region_text(terminal.backend().buffer());
         assert!(
-            !popup.contains("uniqueprojname"),
+            !popup.contains("uniquecontext"),
             "popup region should not list corpus when no active token\n{popup}"
         );
     }
@@ -1847,7 +2428,7 @@ mod tests {
         );
         assert!(
             !popup.contains("uniqueprojname"),
-            "context popup must not list projects\n{popup}"
+            "context popup must not list plus-prefixed legacy tags\n{popup}"
         );
     }
 
@@ -1884,27 +2465,6 @@ mod tests {
             out.push('\n');
         }
         out
-    }
-
-    #[test]
-    fn prompt_autocomplete_popup_renders_project_matches() {
-        let app = build_prompt_app(
-            "(A) 2026-05-01 a +work\n(A) 2026-05-01 b +health\n",
-            "hea",
-            Mode::PromptProject,
-        );
-        let backend = TestBackend::new(80, 30);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| crate::ui::draw(f, &app)).unwrap();
-        let popup = prompt_popup_region_text(terminal.backend().buffer());
-        assert!(
-            popup.contains("health"),
-            "expected 'health' in popup\n{popup}"
-        );
-        assert!(
-            !popup.contains("work"),
-            "expected 'work' not to be in popup (doesn't match 'hea')\n{popup}"
-        );
     }
 
     #[test]

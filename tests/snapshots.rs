@@ -1,4 +1,4 @@
-//! Full-frame snapshot tests for every major mode/view.
+//! Full-frame snapshot tests for every major mode.
 //!
 //! Each scene renders the real `ui::draw` into a fixed-size `TestBackend` and
 //! emits two snapshots:
@@ -22,12 +22,9 @@ use ratatui::style::{Color, Modifier};
 
 use tuxedo::app::{
     App, BuilderField, CalendarState, CalendarTarget, Density, DraftOverlay, Mode,
-    PriorityChooserState, RecurrenceBuilderState, SlashMenuState, Sort, View,
+    PriorityChooserState, RecurrenceBuilderState, SlashMenuState, Sort,
 };
 use tuxedo::config::Config;
-use tuxedo::project_plan::{
-    NodeKind, NodeOrigin, NodeStatus, ProjectCatalog, ProjectNode, ProjectPlan, ProposalState,
-};
 use tuxedo::recurrence::RecUnit;
 use tuxedo::sample;
 use tuxedo::ui;
@@ -247,108 +244,20 @@ fn list_default() {
 }
 
 #[test]
+fn choose_parent() {
+    let mut app = make_app();
+    let source = app.visible_indices()[2];
+    app.cursor = 2;
+    app.indent_task(source);
+    app.cursor = 5;
+    snapshot_app("choose_parent", &app);
+}
+
+#[test]
 fn list_with_search() {
     let mut app = make_app();
     app.set_search("work".to_string());
     snapshot_app("list_with_search", &app);
-}
-
-#[test]
-fn list_with_project_filter() {
-    let mut app = make_app();
-    app.set_project_filter(Some("work".to_string()));
-    snapshot_app("list_with_project_filter", &app);
-}
-
-#[test]
-fn project_brief_dashboard_and_editor() {
-    let dir = std::env::temp_dir().join("tuxedo-project-snapshot-fixture");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create project fixture dir");
-    let path = dir.join("todo.txt");
-    let body = "2026-07-17 Define archive policy +scalingneuro @Paul\n\
-                2026-07-18 Build upload path +scalingneuro @Paul due:2026-07-25\n\
-                2026-07-18 Publish researcher onboarding +scalingneuro @Paul due:2026-08-01\n";
-    std::fs::write(&path, body).expect("seed project fixture");
-    let catalog = ProjectCatalog {
-        revision: 4,
-        projects: vec![
-            ProjectPlan {
-                id: "prj_scalingneuro".into(),
-                name: "scalingneuro".into(),
-                goal: "Make large, quality-checked neuroimaging datasets easy to contribute and use for brain-model scaling research.".into(),
-                start: Some("2026-07-17".into()),
-                target: Some("2026-09-30".into()),
-                nodes: vec![
-                    ProjectNode {
-                        id: "policy".into(),
-                        title: "Lock the canonical raw archive policy".into(),
-                        start: Some("2026-07-17".into()),
-                        end: Some("2026-07-22".into()),
-                        status: NodeStatus::Active,
-                        ..ProjectNode::default()
-                    },
-                    ProjectNode {
-                        id: "ingest".into(),
-                        title: "Ship the contributor ingest path".into(),
-                        start: Some("2026-07-23".into()),
-                        end: Some("2026-08-08".into()),
-                        depends_on: vec!["policy".into()],
-                        ..ProjectNode::default()
-                    },
-                    ProjectNode {
-                        id: "partners".into(),
-                        kind: NodeKind::Milestone,
-                        title: "Confirm the first three repository partners".into(),
-                        start: Some("2026-07-23".into()),
-                        end: Some("2026-08-15".into()),
-                        origin: NodeOrigin::Ai,
-                        proposal_state: ProposalState::Suggested,
-                        status: NodeStatus::Suggested,
-                        ..ProjectNode::default()
-                    },
-                ],
-                evidence_ids: vec!["drive-roadmap".into(), "notion-notes".into()],
-                ..ProjectPlan::default()
-            },
-            ProjectPlan {
-                id: "prj_openneuro_partners".into(),
-                name: "openneuro-partners".into(),
-                goal: "Convert repository conversations into an initial partner cohort.".into(),
-                proposal_state: ProposalState::Suggested,
-                ..ProjectPlan::default()
-            },
-        ],
-        evidence: vec![
-            tuxedo::project_plan::SourceEvidence {
-                id: "drive-roadmap".into(),
-                provider: "google_drive".into(),
-                title: "Scaling Neuro roadmap".into(),
-                ..Default::default()
-            },
-            tuxedo::project_plan::SourceEvidence {
-                id: "notion-notes".into(),
-                provider: "notion".into(),
-                title: "Repository strategy".into(),
-                ..Default::default()
-            },
-        ],
-        ..ProjectCatalog::default()
-    };
-    catalog.save(&path).expect("save project catalog");
-    let mut app = App::new(path, body.into(), "2026-07-17".into(), Config::default());
-    app.prefs.density = Density::Compact;
-    app.prefs.layout.right = true;
-    app.prefs.sort = Sort::File;
-    app.set_project_filter(Some("scalingneuro".into()));
-    snapshot_app("project_brief_compact", &app);
-
-    app.open_project_dashboard();
-    app.set_project_dashboard_cursor(2);
-    snapshot_app("project_dashboard", &app);
-
-    app.begin_project_goal_edit();
-    snapshot_app("project_goal_editor", &app);
 }
 
 #[test]
@@ -370,9 +279,8 @@ fn list_no_sidebars() {
 
 #[test]
 fn list_sidebar_empty_hints() {
-    // Tasks present but none carry +project / @context tags — the sidebar
-    // should fall back to the "tag with +project" / "tag with @context" hints
-    // instead of leaving the PROJECTS / CONTEXTS sections blank.
+    // Tasks present but none carry @context tags — the sidebar should fall
+    // back to its context hint instead of leaving the CONTEXTS section blank.
     let body = "(A) Buy milk\n(B) Call mom\nWrite up notes\n";
     std::fs::write(FIXTURE_PATH, body).expect("seed fixture file");
     let mut app = App::new(
@@ -387,13 +295,6 @@ fn list_sidebar_empty_hints() {
     app.prefs.sort = Sort::Priority;
     app.recompute_visible();
     snapshot_app("list_sidebar_empty_hints", &app);
-}
-
-#[test]
-fn archive_view() {
-    let mut app = make_app();
-    app.set_view(View::Archive);
-    snapshot_app("archive_view", &app);
 }
 
 #[test]
@@ -445,8 +346,29 @@ fn command_palette_preserves_visual_selection() {
 fn insert_dialog() {
     let mut app = make_app();
     app.mode = Mode::Insert;
-    app.draft_set_insert("(A) Buy milk +groceries @errands due:2026-05-10".to_string());
+    app.draft_set_insert("(A) Buy milk @errands due:2026-05-10".to_string());
     snapshot_app("insert_dialog", &app);
+}
+
+#[test]
+fn edit_dialog_wraps_long_task() {
+    let mut app = make_app();
+    app.mode = Mode::Insert;
+    app.selection.enter_edit(0);
+    app.draft_set(
+        "Review the complete launch checklist with exact owners, deadlines, handoff criteria, dependency notes, and the final approval path @laptop due:2026-05-10"
+            .to_string(),
+    );
+    snapshot_app("edit_dialog_wraps_long_task", &app);
+}
+
+#[test]
+fn insert_subtask_dialog() {
+    let mut app = make_app();
+    app.mode = Mode::Insert;
+    app.begin_subtask_draft(0);
+    app.draft_set_insert("Confirm the attendee list".to_string());
+    snapshot_app("insert_subtask_dialog", &app);
 }
 
 #[test]
@@ -457,8 +379,8 @@ fn insert_dialog_after_nl_parse() {
     let mut app = make_app();
     app.mode = Mode::Insert;
     app.draft_set_insert(
-        "Pay rent monthly on the first of the month, show the todo 3 days before the due date. \
-         It's part of project home and context bank"
+        "Pay rent monthly on the first of the month, show the todo 3 days before the due date, \
+         context bank"
             .to_string(),
     );
     let outcome = app.add_from_draft();
@@ -476,7 +398,7 @@ fn insert_slash_menu() {
     // tags and is now picking metadata via `/`.
     let mut app = make_app();
     app.mode = Mode::Insert;
-    app.draft_set_insert("Schedule team offsite +work @phone /".to_string());
+    app.draft_set_insert("Schedule team offsite @phone /".to_string());
     // The `/` lives at the last byte; install the overlay state that
     // `maybe_open_slash_menu` would normally produce.
     let anchor = app.draft.text().len() - 1;
@@ -495,7 +417,7 @@ fn insert_calendar_for_due() {
     // distinguishable in the snapshot.
     let mut app = make_app();
     app.mode = Mode::Insert;
-    app.draft_set_insert("(A) Renew passport before summer trip +travel @errands".to_string());
+    app.draft_set_insert("(A) Renew passport before summer trip @errands".to_string());
     app.draft
         .set_overlay(Some(DraftOverlay::Calendar(CalendarState {
             target: CalendarTarget::Due,
@@ -510,7 +432,7 @@ fn insert_recurrence_builder() {
     // Mirrors mockup 3: recurrence builder open after /rec.
     let mut app = make_app();
     app.mode = Mode::Insert;
-    app.draft_set_insert("Water the plants +home".to_string());
+    app.draft_set_insert("Water the plants @home".to_string());
     app.draft.set_overlay(Some(DraftOverlay::RecurrenceBuilder(
         RecurrenceBuilderState {
             interval: 1,
@@ -527,7 +449,7 @@ fn insert_recurrence_builder() {
 fn insert_priority_chooser() {
     let mut app = make_app();
     app.mode = Mode::Insert;
-    app.draft_set_insert("Buy milk +groceries".to_string());
+    app.draft_set_insert("Buy milk @groceries".to_string());
     app.draft
         .set_overlay(Some(DraftOverlay::PriorityChooser(PriorityChooserState {
             selected: 0,

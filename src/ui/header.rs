@@ -7,13 +7,10 @@ use ratatui::widgets::Paragraph;
 use crate::app::Filter;
 use crate::theme::Theme;
 
-/// Build the human-readable filter chip shown in the header. `+project` /
-/// `@context` / `/search` precedence matches what the sidebar shows. Returns
+/// Build the human-readable context/combo/search chip shown in the header. Returns
 /// `None` when no filter is active.
 pub fn filter_label(filter: &Filter) -> Option<String> {
-    if let Some(p) = &filter.project {
-        Some(format!("+{p}"))
-    } else if let Some(c) = &filter.context {
+    if let Some(c) = &filter.context {
         Some(format!("@{c}"))
     } else if let Some(g) = filter.context_group {
         Some(g.label().to_string())

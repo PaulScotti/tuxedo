@@ -12,7 +12,6 @@ use crate::todo;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilterHit {
-    Project(String),
     Context(String),
     ContextGroup(ContextGroup),
     Saved { name: String, query: String },
@@ -22,7 +21,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme();
     super::fill_bg(frame, area, Style::default().bg(theme.panel));
 
-    let projects = app.project_filter_rows();
     let contexts = ordered_unique(app.tasks(), |t| &t.contexts);
 
     let mut lines: Vec<Line> = Vec::new();
@@ -33,32 +31,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(theme.dim).add_modifier(Modifier::BOLD),
         )],
     ));
-    lines.push(line_pad(theme, vec![Span::raw(" ")]));
-    lines.push(line_pad(
-        theme,
-        vec![Span::styled(
-            " PROJECTS",
-            Style::default()
-                .fg(theme.project)
-                .add_modifier(Modifier::BOLD),
-        )],
-    ));
-    if projects.is_empty() {
-        lines.push(hint_row(theme, "+project", theme.project));
-    } else {
-        for project in &projects {
-            let active = app.filter.project.as_deref() == Some(project.name.as_str());
-            let sigil = if project.suggested { "◇+" } else { "+" };
-            lines.push(filter_row(
-                theme,
-                sigil,
-                &project.name,
-                project.count,
-                active,
-                theme.project,
-            ));
-        }
-    }
     lines.push(line_pad(theme, vec![Span::raw(" ")]));
     lines.push(line_pad(
         theme,
@@ -117,7 +89,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 .tasks()
                 .iter()
                 .filter(|t| {
-                    !t.done && task_match_ci(todo::body_after_priority(&t.raw), &f.query).is_some()
+                    !t.done
+                        && task_match_ci(
+                            &todo::without_internal_metadata(todo::body_after_priority(&t.raw)),
+                            &f.query,
+                        )
+                        .is_some()
                 })
                 .count();
             lines.push(filter_row(theme, "", &f.name, count, active, theme.accent));
@@ -137,20 +114,10 @@ pub fn hit_test(area: Rect, app: &App, x: u16, y: u16) -> Option<FilterHit> {
 }
 
 fn row_hits(app: &App) -> Vec<Option<FilterHit>> {
-    let projects = app.project_filter_rows();
     let contexts = ordered_unique(app.tasks(), |t| &t.contexts);
 
     let mut hits: Vec<Option<FilterHit>> = Vec::new();
     hits.push(None); // FILTERS
-    hits.push(None); // blank
-    hits.push(None); // PROJECTS
-    if projects.is_empty() {
-        hits.push(None);
-    } else {
-        for project in projects {
-            hits.push(Some(FilterHit::Project(project.name)));
-        }
-    }
     hits.push(None); // blank
     hits.push(None); // COMBOS
     for group in ContextGroup::all() {

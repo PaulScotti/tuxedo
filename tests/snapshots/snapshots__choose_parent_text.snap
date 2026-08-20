@@ -1,0 +1,36 @@
+---
+source: tests/snapshots.rs
+expression: buffer_to_text(&buf)
+---
+ FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  20 tas DETAIL                           
+                                                                                                    
+ COMBOS                    (4)  PRIORITY A  ────────────────────── priority                         
+   Work             19      1 ▾   (A) Finish Q2 board deck @laptop created   2026-05-02             
+   Paul+Personal     0      2    ↳       Refresh operating metrics last modified  2026-05-02        
+   Employees        18      3    ↳       Tighten the product narra nesting   level 1                
+   C-Suite           0      4     (A) Call dentist to reschedule c contexts  @laptop                
+   No Context        1     (5)  PRIORITY B  ──────────────────────                                  
+                            5 ▾   (B) Ship the auth refactor @lapt RAW                              
+ CONTEXTS                   6    ↳ ▸     Review pull requests @lap                                  
+   @laptop           7      7    ↳       Run the migration smoke t 2026-05-02 Review pull requests  
+   @errands          4      8     (B) Renew passport before summer @laptop                          
+   @home             4      9     (B) Draft hiring rubric for seni                                  
+   @phone            3     (2)  PRIORITY C  ──────────────────────                                  
+                           10     (C) Pay quarterly estimated taxe                                  
+                           11     (C) Order new running shoes @err                                  
+                           (7)  NO PRIORITY  ───────────────────── CALENDAR                         
+                           12         Pay rent due:2026-05-15 rec:                                  
+                           13         Pick up dry cleaning @errand gcal not loaded                  
+                           14         Schedule annual physical @ph                                  
+                           15         Read "Designing Data-Intensi                                  
+                           16         Send thank-you note to mento                                  
+                           17         Plan Saturday hike with K. @                                  
+                           18         Replace bathroom faucet wash                                  
+                           (2)  DONE  ────────────────────────────                                  
+                           19   ✓     Submit expense report @lapto                                  
+                           20   ✓     Renew domain registration @l                                  
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+ MOVE   click parent · ↑↓ choose · Enter confirm · Esc cancel20 open · 2026-05-06 · tuxedo 2026.7.2

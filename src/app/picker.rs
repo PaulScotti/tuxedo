@@ -3,29 +3,6 @@ use super::types::Mode;
 use crate::core::filter::unique_values;
 
 impl App {
-    /// Enter project-picker mode. Seeds the filter from the cursor task's
-    /// first project (falling back to the current filter, then alphabetical
-    /// first). Inside the picker, j/k cycle through projects.
-    pub fn enter_pick_project(&mut self) {
-        let all = self.project_names_for_navigation();
-        if all.is_empty() {
-            self.flash("no projects");
-            return;
-        }
-        let seed = self
-            .cur_abs()
-            .and_then(|i| self.store.tasks()[i].projects.first().cloned())
-            .filter(|p| all.contains(p))
-            .or_else(|| self.filter.project.clone())
-            .filter(|p| all.contains(p))
-            .unwrap_or_else(|| all[0].clone());
-        self.filter.project = Some(seed);
-        self.cursor = 0;
-        self.mode = Mode::PickProject;
-        self.recompute_visible();
-        self.flash_pick_project();
-    }
-
     pub fn enter_pick_context(&mut self) {
         let all = unique_values(self.store.tasks(), |t| &t.contexts);
         if all.is_empty() {
@@ -81,13 +58,10 @@ impl App {
         self.mode = Mode::Normal;
     }
 
-    /// Cancel an open picker. Clears only the filter that was being picked
-    /// (so escaping the context picker doesn't drop a project filter that
-    /// the user set independently). The saved-filter picker restores the
-    /// search that was active before it opened.
+    /// Cancel an open picker. The saved-filter picker restores the search
+    /// that was active before it opened.
     pub fn pick_cancel(&mut self) {
         match self.mode {
-            Mode::PickProject => self.filter.project = None,
             Mode::PickContext => {
                 self.filter.context = None;
                 self.filter.context_group = None;
@@ -102,19 +76,9 @@ impl App {
         self.recompute_visible();
     }
 
-    /// Step through projects/contexts within picker mode.
+    /// Step through contexts or saved searches within picker mode.
     pub fn pick_step(&mut self, forward: bool) {
         match self.mode {
-            Mode::PickProject => {
-                let all = self.project_names_for_navigation();
-                if all.is_empty() {
-                    return;
-                }
-                self.filter.project = Some(step(&all, self.filter.project.as_deref(), forward));
-                self.cursor = 0;
-                self.recompute_visible();
-                self.flash_pick_project();
-            }
             Mode::PickContext => {
                 let all = unique_values(self.store.tasks(), |t| &t.contexts);
                 if all.is_empty() {
@@ -142,14 +106,6 @@ impl App {
                 self.flash_pick_saved();
             }
             _ => {}
-        }
-    }
-
-    fn flash_pick_project(&mut self) {
-        let all = self.project_names_for_navigation();
-        if let Some(cur) = self.filter.project.clone() {
-            let pos = position_of(&all, &cur);
-            self.flash(format!("+{}  ({}/{})", cur, pos + 1, all.len()));
         }
     }
 
@@ -220,15 +176,12 @@ mod tests {
     #[test]
     fn pick_cancel_clears_only_relevant_filter() {
         let mut app = build_app(crate::sample::TODO_RAW);
-        // Pretend the user already had a project filter set, then opened
-        // the context picker. Cancelling the context picker must keep the
-        // project filter intact.
-        app.filter.project = Some("work".into());
+        app.filter.search = "keep me".into();
         app.enter_pick_context();
         assert!(app.filter.context.is_some());
         app.pick_cancel();
-        assert_eq!(app.filter.project.as_deref(), Some("work"));
         assert!(app.filter.context.is_none());
+        assert_eq!(app.filter.search, "keep me");
         assert_eq!(app.mode, Mode::Normal);
     }
 
@@ -327,25 +280,5 @@ mod tests {
         assert_eq!(app.filter().search, "dup");
         app.pick_step(false); // back-wrap to "c"
         assert_eq!(app.flash_active(), Some("c  (3/3)"));
-    }
-
-    #[test]
-    fn picker_seeds_from_cursor_task_and_steps() {
-        let mut app = build_app(crate::sample::TODO_RAW);
-        // Cursor task's first project is "work". Sidebar order is by count
-        // desc, name asc: [work(4), health(3), finance(1), home(1),
-        // learning(1), personal(1), travel(1)].
-        app.enter_pick_project();
-        assert!(matches!(app.mode, Mode::PickProject));
-        assert_eq!(app.filter.project.as_deref(), Some("work"));
-        // Forward: work → health
-        app.pick_step(true);
-        assert_eq!(app.filter.project.as_deref(), Some("health"));
-        // Forward: health → finance
-        app.pick_step(true);
-        assert_eq!(app.filter.project.as_deref(), Some("finance"));
-        // Backward from finance → health
-        app.pick_step(false);
-        assert_eq!(app.filter.project.as_deref(), Some("health"));
     }
 }

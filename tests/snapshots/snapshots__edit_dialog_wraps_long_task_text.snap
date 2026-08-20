@@ -1,0 +1,36 @@
+---
+source: tests/snapshots.rs
+expression: buffer_to_text(&buf)
+---
+ FILTERS                   ▶▮◀ /tmp/tuxedo-snapshot.txt  •  20 tas DETAIL                           
+                                                                                                    
+ COMBOS                    (4)  PRIORITY A  ────────────────────── priority  (A)                    
+   Work             19      1 ▾ ▸ (A) Finish Q2 board deck @laptop created   2026-05-01             
+   Paul+Personal     0      2    ↳       Refresh operating metrics last modified  2026-05-01        
+   Employees        18      3    ↳       Tighten the product narra due       2026-05-06  today      
+   C-Suite           0      4     (A) Call dentist to reschedule c contexts  @laptop                
+   No Context        1     (5)  PRIORITY B  ──────────────────────                                  
+                            5 ▾   (B) Ship the auth refactor @lapt RAW                              
+ CONTEXTS                   6 ┌ EDIT TASK ───────────────────────────┐                              
+   @laptop           7      7 │  ● TASK                              │ 2026-05-01 Finish Q2 board   
+   @errands          4      8 │  › Review the complete launch        │k @laptop due:2026-05-06      
+   @home             4      9 │    checklist with exact owners,      │                              
+   @phone            3     (2)│    deadlines, handoff criteria,      │                              
+                           10 │    dependency notes, and the final   │                              
+                           11 │    approval path @laptop             │                              
+                           (7)│    due:2026-05-10█                   │ENDAR                         
+                           12 │                                      │                              
+                           13 │    NOTES                             │l not loaded                  
+                           14 │  ›                                   │                              
+                           15 │                                      │                              
+                           16 │  Tab field · Enter save · Esc cancel │                              
+                           17 └──────────────────────────────────────┘                              
+                           18         Replace bathroom faucet wash                                  
+                           (2)  DONE  ────────────────────────────                                  
+                           19   ✓     Submit expense report @lapto                                  
+                           20   ✓     Renew domain registration @l                                  
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+ EDIT   Tab task/notes · click/arrows caret · Enter save · Es20 open · 2026-05-06 · tuxedo 2026.7.2

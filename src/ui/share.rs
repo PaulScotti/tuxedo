@@ -1,5 +1,5 @@
-//! Share overlay: renders the QR code and URL for the in-TUI capture
-//! server. Painted on top of the normal list/sidebars when the user
+//! Share overlay: renders the QR code and URL for the in-TUI browser
+//! workspace. Painted on top of the normal list/sidebars when the user
 //! presses `s`. Dismissal is any key (see `handle_share` in main.rs).
 
 use ratatui::Frame;
@@ -32,7 +32,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" · capture ", Style::default().fg(theme.dim)),
+            Span::styled(" · browser workspace ", Style::default().fg(theme.dim)),
         ]))
         .style(Style::default().bg(theme.panel));
     let inner = block.inner(area);

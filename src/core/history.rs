@@ -47,10 +47,17 @@ impl Store {
         }
         match self.history.pop() {
             Some(prev) => {
-                self.tasks = prev;
+                let current = std::mem::replace(&mut self.tasks, prev);
                 match self.persist() {
                     Ok(()) => UndoOutcome::Undone,
-                    Err(e) => UndoOutcome::Error(e),
+                    Err(e) => {
+                        // The disk still contains `current`. Restore memory
+                        // and put the popped snapshot back so a later write
+                        // cannot leak an undo that was reported as failed.
+                        let failed_target = std::mem::replace(&mut self.tasks, current);
+                        self.history.push(failed_target);
+                        UndoOutcome::Error(e)
+                    }
                 }
             }
             None => UndoOutcome::Nothing,
@@ -59,6 +66,7 @@ impl Store {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::core::test_support::build_store;
@@ -70,5 +78,31 @@ mod tests {
             store.push_history();
         }
         assert_eq!(store.history.len(), UNDO_LIMIT);
+    }
+
+    #[test]
+    fn failed_undo_write_restores_tasks_and_history() {
+        let mut store = build_store("Task\n");
+        assert!(matches!(
+            store.cycle_priority(0),
+            crate::core::PriorityOutcome::Changed { .. }
+        ));
+        let changed = crate::todo::serialize(store.tasks());
+        assert_eq!(store.history.len(), 1);
+
+        let blocker = store.file_path.with_extension("tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        assert!(matches!(
+            store.undo(),
+            UndoOutcome::Error(crate::core::StoreError::Write(_))
+        ));
+        assert_eq!(crate::todo::serialize(store.tasks()), changed);
+        assert_eq!(store.history.len(), 1);
+        assert_eq!(std::fs::read_to_string(&store.file_path).unwrap(), changed);
+
+        std::fs::remove_dir(&blocker).unwrap();
+        assert!(matches!(store.undo(), UndoOutcome::Undone));
+        assert_eq!(store.tasks()[0].raw, "Task");
+        assert!(store.history.is_empty());
     }
 }

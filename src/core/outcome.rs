@@ -12,11 +12,9 @@ use crate::todo::{ParseError, TagError};
 pub enum StoreError {
     /// Writing the todo file (`write_atomic`) failed.
     Write(std::io::Error),
-    /// Reading or writing the sibling `done.txt` failed.
-    ArchiveIo(std::io::Error),
     /// A constructed line failed to parse.
     Parse(ParseError),
-    /// A `+project` / `@context` mutation was rejected.
+    /// An `@context` mutation was rejected.
     Tag(TagError),
 }
 
@@ -24,7 +22,6 @@ impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StoreError::Write(e) => write!(f, "write failed: {e}"),
-            StoreError::ArchiveIo(e) => write!(f, "done.txt: {e}"),
             StoreError::Parse(e) => write!(f, "{e}"),
             StoreError::Tag(e) => write!(f, "{e}"),
         }
@@ -105,6 +102,16 @@ pub enum EditOutcome {
     Error(StoreError),
 }
 
+/// Result of an indent/outdent operation over one task and its descendants.
+#[derive(Debug)]
+pub enum HierarchyOutcome {
+    Changed { abs: usize, depth: usize },
+    Unchanged,
+    OutOfRange,
+    Aborted(Reconcile),
+    Error(StoreError),
+}
+
 #[derive(Debug)]
 pub enum TagOutcome {
     Added {
@@ -115,20 +122,10 @@ pub enum TagOutcome {
         abs: usize,
         name: String,
     },
-    /// Project already present (no-op).
+    /// Context already in the requested state (no-op).
     Unchanged,
     InvalidName,
     OutOfRange,
-    Aborted(Reconcile),
-    Error(StoreError),
-}
-
-/// Atomic project application for an AI-generated backlog plan. All accepted
-/// tags share one undo snapshot and one file write.
-#[derive(Debug)]
-pub enum ProjectBatchOutcome {
-    Applied { count: usize },
-    Nothing,
     Aborted(Reconcile),
     Error(StoreError),
 }
@@ -146,33 +143,6 @@ pub enum BulkDeleteOutcome {
     Done { deleted: usize },
     Nothing,
     Aborted(Reconcile),
-    Error(StoreError),
-}
-
-#[derive(Debug)]
-pub enum ArchiveOutcome {
-    Archived { count: usize },
-    Nothing,
-    Aborted(Reconcile),
-    Error(StoreError),
-}
-
-#[derive(Debug)]
-pub enum UnarchiveOutcome {
-    Unarchived,
-    OutOfRange,
-    Aborted(Reconcile),
-    /// `done.txt` changed under us; the mutation was refused and the archive
-    /// reloaded from disk.
-    DoneReloaded,
-    Error(StoreError),
-}
-
-#[derive(Debug)]
-pub enum ArchiveDeleteOutcome {
-    Deleted,
-    OutOfRange,
-    DoneReloaded,
     Error(StoreError),
 }
 

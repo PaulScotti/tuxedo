@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::app::{App, GroupKey, ListDueBucket, Mode, View};
+use crate::app::{App, GroupKey, ListDueBucket, Mode};
 use crate::theme::Theme;
 use crate::ui::{header, keep_cursor_visible, task_row};
 
@@ -74,9 +74,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 cursor: i == app.cursor && app.mode != Mode::Help && app.mode != Mode::Settings,
                 multi_mode: app.effective_mode() == Mode::Visual,
                 multi_checked: app.selection.is_selected(abs),
-                selected: app.selection.is_selected(abs),
+                selected: app.selection.is_selected(abs) || app.pending_nest_source() == Some(abs),
                 calendar_active: app.task_has_current_gcal_event_at(abs, now),
                 show_line_num: app.prefs.layout.line_num,
+                has_children: app
+                    .tasks()
+                    .get(abs + 1)
+                    .is_some_and(|next| next.depth > task.depth),
+                display_depth: None,
                 match_term: if app.filter.search.is_empty() {
                     None
                 } else {
@@ -97,7 +102,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         }
     }
 
-    let scroll_cell = &app.view_scroll[View::List.idx()];
+    let scroll_cell = &app.view_scroll;
     let scroll = keep_cursor_visible(
         scroll_cell.get(),
         cursor_line,
@@ -117,7 +122,7 @@ pub fn hit_cursor(area: Rect, app: &App, x: u16, y: u16) -> Option<usize> {
     if !super::contains(body_area, x, y) {
         return None;
     }
-    let scroll = usize::from(app.view_scroll[View::List.idx()].get());
+    let scroll = usize::from(app.view_scroll.get());
     let line = usize::from(y.saturating_sub(body_area.y)).saturating_add(scroll);
     task_line_map(app).get(line).copied().flatten()
 }
@@ -205,7 +210,6 @@ fn group_count_key(gk: &GroupKey) -> String {
         GroupKey::ListPriority(None) => "p:_".to_string(),
         GroupKey::ListDue(b) => format!("d:{}", b.label()),
         // Not produced for List view; encode defensively.
-        GroupKey::ArchiveDate(d) => format!("a:{d}"),
         GroupKey::None => String::new(),
     }
 }
@@ -216,7 +220,6 @@ fn group_header<'a>(theme: &Theme, gk: &GroupKey, count: usize) -> Line<'a> {
         GroupKey::ListPriority(None) => ("NO PRIORITY".to_string(), theme.dim),
         GroupKey::ListDue(b) => (b.label().to_string(), due_bucket_color(theme, *b)),
         // Defensive fallthrough — not produced under List view.
-        GroupKey::ArchiveDate(d) => (d.clone(), theme.accent),
         GroupKey::None => (String::new(), theme.fg),
     };
 
@@ -243,6 +246,7 @@ fn due_bucket_color(theme: &Theme, b: ListDueBucket) -> Color {
     match b {
         ListDueBucket::Overdue => theme.overdue,
         ListDueBucket::Today => theme.today,
+        ListDueBucket::Tomorrow => theme.due,
         ListDueBucket::ThisWeek => theme.accent,
         ListDueBucket::NextWeek => theme.accent,
         ListDueBucket::Later => theme.accent,

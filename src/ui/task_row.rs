@@ -14,6 +14,9 @@ pub struct RowOpts<'a> {
     pub selected: bool,
     pub calendar_active: bool,
     pub show_line_num: bool,
+    pub has_children: bool,
+    /// Optional view-only hierarchy depth.
+    pub display_depth: Option<usize>,
     pub match_term: Option<&'a str>,
     pub today: &'a str,
     /// `key:value` tokens whose key is in this list are omitted from the
@@ -40,6 +43,23 @@ pub fn build_line<'a>(task: &'a Task, opts: RowOpts<'a>, theme: &Theme) -> Line<
         };
         spans.push(Span::styled(mark, Style::default().fg(c)));
     }
+
+    // Make hierarchy spatial, not just symbolic: every literal leading tab
+    // moves the entire task presentation three terminal columns to the right.
+    // The branch glyph remains as a secondary cue, but a depth-one child now
+    // visibly starts beneath its parent instead of sharing the same text edge.
+    let depth = opts.display_depth.unwrap_or(task.depth);
+    if depth > 0 {
+        spans.push(Span::raw("   ".repeat(depth)));
+    }
+    let tree_glyph = if opts.has_children {
+        "▾ "
+    } else if depth > 0 {
+        "↳ "
+    } else {
+        "  "
+    };
+    spans.push(Span::styled(tree_glyph, Style::default().fg(theme.subtask)));
 
     // status glyph + priority box
     let glyph = if task.done {
@@ -233,21 +253,17 @@ fn push_token_spans<'a>(
     }
 }
 
-/// True when `token` is a `key:value` pair whose key (case-insensitively)
-/// appears in `hidden_keys`. Empty list short-circuits so the common path
-/// stays allocation- and comparison-free.
+/// True when `token` is internal bookkeeping or a `key:value` pair whose key
+/// appears in `hidden_keys` (case-insensitively).
 fn is_hidden_kv(token: &str, hidden_keys: &[String]) -> bool {
-    if hidden_keys.is_empty() {
-        return false;
-    }
-    crate::todo::tokens(token)
-        .first()
-        .and_then(|token| token.key_value)
-        .is_some_and(|metadata| {
-            hidden_keys
-                .iter()
-                .any(|hidden| hidden.eq_ignore_ascii_case(metadata.key))
-        })
+    crate::todo::tokens(token).first().is_some_and(|parsed| {
+        crate::todo::is_internal_metadata_token(parsed)
+            || parsed.key_value.is_some_and(|metadata| {
+                hidden_keys
+                    .iter()
+                    .any(|hidden| hidden.eq_ignore_ascii_case(metadata.key))
+            })
+    })
 }
 
 pub(crate) fn is_url_token(token: &str) -> bool {
@@ -266,17 +282,13 @@ pub(crate) fn url_token_style(task_done: bool, theme: &Theme) -> Style {
 }
 
 fn sigil_token_color(token: &str, task: &Task, theme: &Theme) -> Option<Color> {
-    if !token.starts_with('+') && !token.starts_with('@') {
+    if !token.starts_with('@') {
         return None;
     }
     if task.done {
         return Some(theme.done);
     }
-    if token.starts_with('+') {
-        Some(theme.project)
-    } else {
-        Some(theme.context)
-    }
+    Some(theme.context)
 }
 
 fn apply_dim(style: Style, dim: bool) -> Style {
@@ -390,6 +402,8 @@ mod tests {
             selected: false,
             calendar_active,
             show_line_num: false,
+            has_children: false,
+            display_depth: None,
             match_term,
             today: "2026-05-06",
             hidden_keys,
@@ -421,6 +435,28 @@ mod tests {
             .map(|s| s.content.as_ref())
             .collect();
         assert_eq!(highlighted, "Wu");
+    }
+
+    #[test]
+    fn subtask_body_is_indented_three_columns_per_level() {
+        let root = parse_line("Root").unwrap();
+        let child = parse_line("\tChild").unwrap();
+        let grandchild = parse_line("\t\tGrandchild").unwrap();
+        let opts = row_opts(None, &[], false);
+
+        let rendered_column = |task: &Task, needle: &str| {
+            let rendered = build_line(task, opts, &MUTED)
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>();
+            let byte_offset = rendered.find(needle).unwrap();
+            rendered[..byte_offset].chars().count()
+        };
+
+        let root_column = rendered_column(&root, "Root");
+        assert_eq!(rendered_column(&child, "Child"), root_column + 3);
+        assert_eq!(rendered_column(&grandchild, "Grandchild"), root_column + 6);
     }
 
     /// Render `raw` and return the body text (all span content joined,
@@ -477,6 +513,25 @@ mod tests {
         assert_eq!(
             body_text("Call dentist uid:abc @phone +health", &[]),
             "Call dentist uid:abc @phone +health",
+        );
+    }
+
+    #[test]
+    fn modified_metadata_is_hidden_even_without_user_hidden_keys() {
+        assert_eq!(
+            body_text("Call dentist @phone modified:2026-07-20T21:30:00.000Z", &[]),
+            "Call dentist @phone",
+        );
+    }
+
+    #[test]
+    fn inline_notes_are_hidden_even_without_user_hidden_keys() {
+        assert_eq!(
+            body_text(
+                r#"Call dentist @phone notes:"Bring the referral letter""#,
+                &[]
+            ),
+            "Call dentist @phone",
         );
     }
 

@@ -14,9 +14,8 @@ const NAVIGATION: Section = (
     &[
         ("j / ↓", "next task"),
         ("k / ↑", "previous task"),
-        ("gg", "first task"),
-        ("G", "last task"),
-        ("Ctrl-d / Ctrl-u", "page down / up"),
+        ("click", "select task"),
+        ("double-click", "edit task"),
     ],
 );
 
@@ -24,14 +23,15 @@ const EDITING: Section = (
     "EDITING",
     &[
         ("n", "new task"),
-        ("e / i", "edit normal / insert"),
+        ("N", "new sub-task"),
+        ("Enter", "edit selected task"),
+        ("c", "copy task text"),
+        ("Tab, click parent", "move subtree under it"),
+        ("Shift-Tab", "unnest subtree"),
         ("r", "reschedule task"),
-        ("x / dd", "complete / delete"),
-        ("1-9 / P / W", "set priority / P / W"),
+        ("x / dd / Delete", "complete / delete"),
         ("p", "cycle A→B→C→·"),
-        ("c / +", "context / project"),
-        ("o / O", "open / create note"),
-        ("yy / yb", "copy line / body"),
+        ("P / W", "toggle pending / waiting"),
         ("u", "undo"),
     ],
 );
@@ -40,28 +40,18 @@ const VIEW: Section = (
     "VIEW",
     &[
         ("/", "search tasks"),
-        ("fp / fc", "filter project/context"),
-        ("Enter", "open project dashboard"),
-        ("ff / fs", "saved filter pick/save"),
-        ("S", "cycle sort"),
-        ("v / space", "visual / select row"),
-        ("l / a", "list / archive view"),
-        ("A", "archive completed"),
-        ("H / F", "done section / future"),
-        ("[ / ]", "toggle filter / detail"),
-        ("T", "theme picker"),
-        ("D / L", "density / line nums"),
+        ("[", "toggle filter sidebar"),
+        ("]", "toggle task details"),
+        ("sidebar click", "pick combo/context"),
     ],
 );
 
 const SYSTEM: Section = (
     "SYSTEM",
     &[
-        (": / Ctrl-P", "command palette"),
-        ("s", "share capture QR"),
-        ("C", "sync Google Calendar"),
+        (":", "command palette"),
+        ("s", "open browser workspace"),
         ("V", "sync tasks website"),
-        ("\\", "toggle mouse capture"),
         ("? / , / q", "help / settings / quit"),
     ],
 );
@@ -73,13 +63,12 @@ const FORMAT: Section = (
         ("(A)-(Z)", "letter priority"),
         ("(P) / (W)", "pending / waiting buckets"),
         ("YYYY-MM-DD", "creation / done date"),
-        ("+project", "project tag(s)"),
         ("@context", "context; @Paul default"),
+        ("leading Tab", "one sub-task level"),
         ("due:YYYY-MM-DD", "due date"),
         ("t:YYYY-MM-DD", "show-after threshold"),
         ("l:30m / l:1h", "task length"),
-        ("note:path", "quoted paths supported"),
-        ("rec:+1d", "strict recurrence"),
+        ("rec:1b / +1b", "weekday; + strict"),
         ("x DATE BODY", "completed task prefix"),
     ],
 );

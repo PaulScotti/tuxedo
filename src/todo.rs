@@ -19,7 +19,7 @@ impl std::fmt::Display for ParseError {
     }
 }
 
-/// Why a `+project` / `@context` mutation was rejected. `Invalid` covers
+/// Why an `@context` mutation was rejected. `Invalid` covers
 /// names that would break tokenization (whitespace, sigils, colons); `Parse`
 /// would fire only if a constructed line failed to re-parse, which the
 /// validators ensure cannot happen.
@@ -60,12 +60,19 @@ impl std::fmt::Display for TagError {
 
 #[derive(Debug, Clone)]
 pub struct Task {
+    /// Nesting level in the task tree. A level is represented on disk by one
+    /// literal leading tab, keeping the file readable by ordinary todo.txt
+    /// tools while giving Tuxedo an unambiguous hierarchy marker.
+    pub depth: usize,
     pub raw: String,
     pub done: bool,
     pub done_date: Option<String>,
     pub priority: Option<char>,
     pub created_date: Option<String>,
-    pub projects: Vec<String>,
+    /// Date of the most recent Tuxedo-managed mutation when it cannot be
+    /// inferred from `created_date` or `done_date`. Stored as an internal
+    /// `modified:YYYY-MM-DD` extension and omitted from task text surfaces.
+    pub modified_date: Option<String>,
     pub contexts: Vec<String>,
     pub due: Option<String>,
     /// Raw value of the `rec:` tag if present, e.g. `"+1m"` or `"3b"`. Stored
@@ -80,12 +87,13 @@ pub struct Task {
     /// or `"-3d"`. Stored unparsed for round-trip integrity; the visibility
     /// filter parses it on demand via `crate::threshold`.
     pub threshold: Option<String>,
-    /// Stable machine identity used by project plans and calendar sync.
+    /// Stable machine identity used by integrations such as calendar sync.
     /// Kept as an ordinary todo.txt `uid:value` extension for compatibility.
     pub uid: Option<String>,
-    /// Note paths attached with `note:path` or `note:"path with spaces"`.
-    /// Values are decoded, while `raw` keeps the original spelling intact.
-    pub notes: Vec<String>,
+    /// Optional inline details entered in the Edit Task dialog. Stored as a
+    /// hidden `notes:` extension only when non-empty, so ordinary task lines
+    /// do not acquire placeholder metadata.
+    pub notes: Option<String>,
 }
 
 /// A whitespace-delimited todo.txt token. A complete quoted `key:"value"`
@@ -287,7 +295,8 @@ pub fn format_kv(key: &str, value: &str) -> Option<String> {
 }
 
 pub fn parse_line(raw: &str) -> Result<Task, ParseError> {
-    let line = raw.trim();
+    let depth = raw.bytes().take_while(|byte| *byte == b'\t').count();
+    let line = raw[depth..].trim();
     if line.is_empty() {
         return Err(ParseError::Empty);
     }
@@ -316,22 +325,31 @@ pub fn parse_line(raw: &str) -> Result<Task, ParseError> {
         rest = after;
     }
 
-    let projects = collect_tokens(rest, '+');
     let contexts = collect_tokens(rest, '@');
+    // Older development builds briefly wrote full RFC 3339 timestamps. Read
+    // those compatibly as their date so the next mutation compacts the token.
+    let modified_date = find_kv(rest, "modified").map(|value| {
+        value
+            .get(..10)
+            .filter(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok())
+            .unwrap_or(&value)
+            .to_string()
+    });
     let due = find_kv(rest, "due");
     let rec = find_kv(rest, "rec");
     let length = find_kv(rest, "l");
     let threshold = find_kv(rest, "t");
     let uid = find_kv(rest, "uid");
-    let notes = kv_values(rest, "note");
+    let notes = find_kv(rest, "notes");
 
     Ok(Task {
+        depth,
         raw: line.to_string(),
         done,
         done_date,
         priority,
         created_date,
-        projects,
+        modified_date,
         contexts,
         due,
         rec,
@@ -425,6 +443,9 @@ pub fn parse_file(s: &str) -> Vec<Task> {
 pub fn serialize(tasks: &[Task]) -> String {
     let mut out = String::new();
     for t in tasks {
+        for _ in 0..t.depth {
+            out.push('\t');
+        }
         out.push_str(&t.raw);
         out.push('\n');
     }
@@ -495,6 +516,118 @@ impl Task {
         self.replace_from_raw(&tokens.join(" "))
             .map_err(UidError::Parse)?;
         Ok(true)
+    }
+
+    /// Record a mutation date, replacing duplicate `modified:` tokens. The
+    /// token is omitted when the same date is already represented by the
+    /// creation or completion prefix.
+    pub fn set_modified_date(&mut self, date: &str) -> Result<(), ParseError> {
+        let mut out = Vec::new();
+        for token in tokens(&self.raw) {
+            if !kv_token_is(&token, "modified") {
+                out.push(token.raw.to_string());
+            }
+        }
+        let date_is_inferred =
+            self.created_date.as_deref() == Some(date) || self.done_date.as_deref() == Some(date);
+        if !date_is_inferred {
+            out.push(format!("modified:{date}"));
+        }
+        self.replace_from_raw(&out.join(" "))
+    }
+
+    /// Replace the optional inline notes extension. Whitespace is compacted
+    /// to a single line because todo.txt is line-oriented; the TUI wraps that
+    /// text visually in both the editor and Detail panel.
+    pub fn set_notes(&mut self, value: &str) -> Result<(), ParseError> {
+        let notes = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut out = tokens(&self.raw)
+            .into_iter()
+            .filter(|token| !kv_token_is(token, "notes"))
+            .map(|token| token.raw.to_string())
+            .collect::<Vec<_>>();
+        if !notes.is_empty()
+            && let Some(token) = format_kv("notes", &notes)
+        {
+            out.push(token);
+        }
+        self.replace_from_raw(&out.join(" "))
+    }
+
+    /// Last-modified date for presentation and APIs, including compact dates
+    /// inferred from standard todo.txt prefixes.
+    pub fn inferred_modified_date(&self) -> Option<&str> {
+        self.modified_date
+            .as_deref()
+            .or(self.done_date.as_deref())
+            .or(self.created_date.as_deref())
+    }
+
+    /// Canonical task text suitable for direct editing or public/browser
+    /// display. Internal bookkeeping extensions are restored by the Store
+    /// when the edited task is saved.
+    pub fn editable_raw(&self) -> String {
+        without_internal_metadata(&self.raw)
+    }
+
+    /// Text shown in the direct-edit popup. Creation and modification
+    /// bookkeeping stay out of the typing surface; priority, completion state,
+    /// and user-authored task metadata remain visible and editable.
+    pub fn editor_raw(&self) -> String {
+        let clean = self.editable_raw();
+        let body = body_after_priority(&clean);
+        let mut parts = Vec::new();
+        if self.done {
+            parts.push("x".to_string());
+            if let Some(done_date) = &self.done_date {
+                parts.push(done_date.clone());
+            }
+        }
+        if let Some(priority) = self.priority {
+            parts.push(format!("({priority})"));
+        }
+        if !body.is_empty() {
+            parts.push(body.to_string());
+        }
+        parts.join(" ")
+    }
+
+    /// Reattach the immutable date prefixes hidden by [`Task::editor_raw`].
+    /// Completion is changed with the dedicated toggle, not by editing its
+    /// serialized prefix; the priority still comes from the edited text.
+    pub fn restore_editor_raw(&self, editor_raw: &str) -> Result<String, ParseError> {
+        let editor = parse_line(editor_raw)?;
+        let mut body = editor_raw.trim();
+        if self.done
+            && let Some(after_x) = strip_prefix_x(body)
+        {
+            body = after_x;
+            if let Some((_, after_done)) = take_iso_date_prefix(body) {
+                body = after_done;
+            }
+        }
+        if let Some((_, after_priority)) = take_priority_prefix(body) {
+            body = after_priority;
+        }
+        let mut parts = Vec::new();
+        if self.done {
+            parts.push("x".to_string());
+            if let Some(done_date) = &self.done_date {
+                parts.push(done_date.clone());
+            }
+        }
+        if let Some(priority) = editor.priority {
+            parts.push(format!("({priority})"));
+        }
+        if let Some(created_date) = &self.created_date {
+            parts.push(created_date.clone());
+        }
+        if !body.is_empty() {
+            parts.push(body.to_string());
+        }
+        let restored = parts.join(" ");
+        parse_line(&restored)?;
+        Ok(restored)
     }
 
     /// Duration in minutes for scheduling. Missing or malformed `l:` values
@@ -571,12 +704,6 @@ impl Task {
         Ok(next)
     }
 
-    /// Append `+name` to the line. Returns `Ok(true)` if added, `Ok(false)`
-    /// if the project was already present.
-    pub fn add_project(&mut self, name: &str) -> Result<bool, TagError> {
-        self.add_tag(name, '+', |t| &t.projects)
-    }
-
     /// Append `@name` to the line. Returns `Ok(true)` if added, `Ok(false)`
     /// if the context was already present.
     pub fn add_context(&mut self, name: &str) -> Result<bool, TagError> {
@@ -623,7 +750,11 @@ impl Task {
     /// Re-parse `raw` and overwrite self. Only mutates on success, so a
     /// failed parse leaves the task untouched.
     fn replace_from_raw(&mut self, raw: &str) -> Result<(), ParseError> {
-        *self = parse_line(raw)?;
+        let mut parsed = parse_line(raw)?;
+        // Task text edits never implicitly move a task in the tree. Structural
+        // moves go through the dedicated indent/outdent mutations instead.
+        parsed.depth = self.depth;
+        *self = parsed;
         Ok(())
     }
 }
@@ -712,7 +843,7 @@ pub fn strip_priority(raw: &str) -> &str {
     raw
 }
 
-/// A project/context name is valid if non-empty and contains no characters
+/// A context name is valid if non-empty and contains no characters
 /// that would break the todo.txt tokenization: whitespace splits a tag in
 /// half, and `+`/`@`/`:` collide with the format's own sigils.
 pub fn is_valid_tag_name(name: &str) -> bool {
@@ -743,7 +874,9 @@ pub fn generate_uid() -> Result<String, UidError> {
 }
 
 fn kv_token_is(token: &TodoToken<'_>, key: &str) -> bool {
-    token.key_value.is_some_and(|metadata| metadata.key == key)
+    token
+        .key_value
+        .is_some_and(|metadata| metadata.key.eq_ignore_ascii_case(key))
 }
 
 fn kv_raw_token_is(token: &str, key: &str) -> bool {
@@ -770,8 +903,9 @@ pub fn body_after_priority(raw: &str) -> &str {
 }
 
 /// Description text only: strip the leading `x `, done/created dates, and
-/// priority via `body_after_priority`, then drop every `+project`,
-/// `@context`, and `key:value` token from what remains. Whitespace between
+/// priority via `body_after_priority`, then drop every `@context` and
+/// `key:value` token from what remains. A `+word` is ordinary task text.
+/// Whitespace between
 /// surviving words collapses to single spaces. Returns an owned `String`
 /// because we're filtering tokens, not slicing a prefix.
 pub fn body_only(raw: &str) -> String {
@@ -785,17 +919,27 @@ pub fn body_only(raw: &str) -> String {
 
 fn is_meta_token(token: &TodoToken<'_>) -> bool {
     let tok = token.raw;
-    if let Some(rest) = tok.strip_prefix('+')
-        && !rest.is_empty()
-    {
-        return true;
-    }
     if let Some(rest) = tok.strip_prefix('@')
         && !rest.is_empty()
     {
         return true;
     }
     token.key_value.is_some()
+}
+
+/// Internal bookkeeping metadata is durable in todo.txt but never part of
+/// the human-authored task description.
+pub fn is_internal_metadata_token(token: &TodoToken<'_>) -> bool {
+    kv_token_is(token, "modified") || kv_token_is(token, "notes")
+}
+
+pub fn without_internal_metadata(raw: &str) -> String {
+    tokens(raw)
+        .into_iter()
+        .filter(|token| !is_internal_metadata_token(token))
+        .map(|token| token.raw)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -816,51 +960,164 @@ mod tests {
     }
 
     #[test]
+    fn modified_metadata_is_date_only_and_omits_inferred_dates() {
+        let mut task =
+            parse_line("2026-05-01 Draft report modified:2026-07-20T21:30:00.000Z @Paul").unwrap();
+        assert_eq!(task.modified_date.as_deref(), Some("2026-07-20"));
+        assert_eq!(task.editable_raw(), "2026-05-01 Draft report @Paul");
+
+        task.set_modified_date("2026-07-21").unwrap();
+        assert_eq!(task.modified_date.as_deref(), Some("2026-07-21"));
+        assert_eq!(task.raw.matches("modified:").count(), 1);
+        assert!(task.raw.ends_with("modified:2026-07-21"));
+        assert_eq!(task.editable_raw(), "2026-05-01 Draft report @Paul");
+
+        task.set_modified_date("2026-05-01").unwrap();
+        assert!(task.modified_date.is_none());
+        assert!(!task.raw.contains("modified:"));
+        assert_eq!(task.inferred_modified_date(), Some("2026-05-01"));
+
+        let mut completed =
+            parse_line("x 2026-07-20 2026-05-01 Finished report modified:2026-07-19").unwrap();
+        completed.set_modified_date("2026-07-20").unwrap();
+        assert!(completed.modified_date.is_none());
+        assert!(!completed.raw.contains("modified:"));
+        assert_eq!(completed.inferred_modified_date(), Some("2026-07-20"));
+    }
+
+    #[test]
+    fn inline_notes_are_optional_hidden_and_safely_quoted() {
+        let mut task = parse_line("2026-05-01 Draft report @Paul").unwrap();
+        assert!(task.notes.is_none());
+        assert!(!task.raw.contains("notes:"));
+
+        let value = r#"Confirm the "Mayo" owner and C:\brief"#;
+        task.set_notes(value).unwrap();
+        assert_eq!(task.notes.as_deref(), Some(value));
+        assert!(
+            task.raw
+                .contains(r#"notes:"Confirm the \"Mayo\" owner and C:\\brief""#)
+        );
+        assert_eq!(task.editable_raw(), "2026-05-01 Draft report @Paul");
+        assert_eq!(task.editor_raw(), "Draft report @Paul");
+
+        task.set_modified_date("2026-07-21").unwrap();
+        assert_eq!(
+            task.notes.as_deref(),
+            Some(value),
+            "modification bookkeeping must not erase inline notes"
+        );
+
+        task.set_notes(" \n\t ").unwrap();
+        assert!(task.notes.is_none());
+        assert!(!task.raw.contains("notes:"));
+        assert!(task.raw.contains("modified:2026-07-21"));
+    }
+
+    #[test]
+    fn direct_editor_hides_dates_and_restores_creation_prefix_exactly() {
+        let pending =
+            parse_line("(A) 2026-05-01 Draft report @Paul modified:2026-07-20T21:30:00.000Z")
+                .unwrap();
+        assert_eq!(pending.editor_raw(), "(A) Draft report @Paul");
+        assert_eq!(
+            pending
+                .restore_editor_raw("(B) Revised report @Paul")
+                .unwrap(),
+            "(B) 2026-05-01 Revised report @Paul"
+        );
+
+        let completed =
+            parse_line("x 2026-07-20 2026-05-01 Finished report modified:2026-07-20T21:30:00.000Z")
+                .unwrap();
+        assert_eq!(completed.editor_raw(), "x 2026-07-20 Finished report");
+        assert_eq!(
+            completed
+                .restore_editor_raw("x 2026-07-20 Revised finished report")
+                .unwrap(),
+            "x 2026-07-20 2026-05-01 Revised finished report"
+        );
+
+        let date_leading_body = parse_line("2026-05-01 2026-06-01 launch event").unwrap();
+        assert_eq!(date_leading_body.editor_raw(), "2026-06-01 launch event");
+        assert_eq!(
+            date_leading_body
+                .restore_editor_raw("2026-06-02 revised launch event")
+                .unwrap(),
+            "2026-05-01 2026-06-02 revised launch event"
+        );
+    }
+
+    #[test]
+    fn literal_tabs_round_trip_as_task_depth() {
+        let tasks = parse_file("parent\n\tchild\n\t\tgrandchild @Paul\nnext\n");
+        assert_eq!(
+            tasks.iter().map(|task| task.depth).collect::<Vec<_>>(),
+            vec![0, 1, 2, 0]
+        );
+        assert_eq!(tasks[1].raw, "child");
+        assert_eq!(tasks[2].raw, "grandchild @Paul");
+        assert_eq!(
+            serialize(&tasks),
+            "parent\n\tchild\n\t\tgrandchild @Paul\nnext\n"
+        );
+    }
+
+    #[test]
+    fn leading_spaces_do_not_create_hierarchy() {
+        let task = parse_line("  child-like prose").unwrap();
+        assert_eq!(task.depth, 0);
+        assert_eq!(task.raw, "child-like prose");
+    }
+
+    #[test]
     fn quoted_metadata_is_one_token_and_decodes_escapes() {
-        let raw = r#"Task note:"projects/My \"Plan\".md" +work"#;
+        let raw = r#"Task notes:"Discuss the \"Plan\" carefully" +work"#;
         let parsed = parse_line(raw).unwrap();
-        assert_eq!(parsed.notes, vec![r#"projects/My "Plan".md"#]);
-        assert_eq!(parsed.projects, vec!["work"]);
+        assert_eq!(
+            parsed.notes.as_deref(),
+            Some(r#"Discuss the "Plan" carefully"#)
+        );
         assert_eq!(tokens(raw).len(), 3);
-        assert_eq!(body_only(raw), "Task");
+        assert_eq!(body_only(raw), "Task +work");
     }
 
     #[test]
     fn quoted_metadata_does_not_leak_embedded_tags() {
-        let parsed = parse_line(r#"Task note:"folder/+private @hidden.md" +public @desk"#).unwrap();
-        assert_eq!(parsed.projects, vec!["public"]);
+        let parsed = parse_line(r#"Task notes:"private +detail @hidden" +public @desk"#).unwrap();
         assert_eq!(parsed.contexts, vec!["desk"]);
-        assert_eq!(parsed.notes, vec!["folder/+private @hidden.md"]);
+        assert_eq!(parsed.notes.as_deref(), Some("private +detail @hidden"));
+        assert_eq!(body_only(&parsed.raw), "Task +public");
     }
 
     #[test]
     fn malformed_quotes_remain_plain_text() {
         for raw in [
-            r#"Task note:"unterminated path"#,
-            r#"Task note:"closed"junk +work"#,
-            r#"Task note:"" +work"#,
+            r#"Task notes:"unterminated details"#,
+            r#"Task notes:"closed"junk +work"#,
+            r#"Task notes:"" +work"#,
         ] {
             let parsed = parse_line(raw).unwrap();
-            assert!(parsed.notes.is_empty(), "{raw}");
-            assert!(body_only(raw).contains("note:"), "{raw}");
+            assert!(parsed.notes.is_none(), "{raw}");
+            assert!(body_only(raw).contains("notes:"), "{raw}");
         }
     }
 
     #[test]
     fn multiple_quoted_values_and_unicode_whitespace_parse() {
-        let raw = "Task\u{2003}note:\"one two.md\" note:three.md";
+        let raw = "Task\u{2003}notes:\"one two\" notes:three";
         let parsed = parse_line(raw).unwrap();
-        assert_eq!(parsed.notes, vec!["one two.md", "three.md"]);
+        assert_eq!(parsed.notes.as_deref(), Some("one two"));
     }
 
     #[test]
     fn uid_and_context_mutations_ignore_text_inside_quoted_metadata() {
-        let mut task = parse_line(r#"Task note:"uid:fake @desk.md" @desk uid:real"#).unwrap();
+        let mut task = parse_line(r#"Task notes:"uid:fake @desk" @desk uid:real"#).unwrap();
         task.set_uid("new").unwrap();
-        assert!(task.raw.contains(r#"note:"uid:fake @desk.md""#));
+        assert!(task.raw.contains(r#"notes:"uid:fake @desk""#));
         assert_eq!(task.uid.as_deref(), Some("new"));
         task.remove_context("desk").unwrap();
-        assert!(task.raw.contains(r#"note:"uid:fake @desk.md""#));
+        assert!(task.raw.contains(r#"notes:"uid:fake @desk""#));
         assert!(task.contexts.is_empty());
     }
 
@@ -898,8 +1155,8 @@ mod tests {
         assert_eq!(t.priority, Some('A'));
         assert_eq!(t.created_date.as_deref(), Some("2026-04-28"));
         assert_eq!(t.due.as_deref(), Some("2026-05-08"));
-        assert_eq!(t.projects, vec!["health"]);
         assert_eq!(t.contexts, vec!["phone"]);
+        assert!(t.raw.contains("+health"));
         assert!(!t.done);
         assert_eq!(t.rec, None);
     }
@@ -1004,11 +1261,11 @@ mod tests {
         // is_valid_key can't regress this without an explicit test failure.
         assert_eq!(
             body_only("2026-04-01 Renew passport t:2026-08-01 +personal"),
-            "Renew passport",
+            "Renew passport +personal",
         );
         assert_eq!(
             body_only("Pay rent due:2026-06-01 t:-3d +finance"),
-            "Pay rent",
+            "Pay rent +finance",
         );
     }
 
@@ -1018,17 +1275,17 @@ mod tests {
         assert!(t.done);
         assert_eq!(t.done_date.as_deref(), Some("2026-05-05"));
         assert_eq!(t.created_date.as_deref(), Some("2026-05-01"));
-        assert_eq!(t.projects, vec!["work"]);
+        assert!(t.raw.contains("+work"));
     }
 
     #[test]
     fn parses_all_sample_lines() {
         let parsed = parse_file(crate::sample::TODO_RAW);
-        assert_eq!(parsed.len(), 19);
+        assert_eq!(parsed.len(), 21);
         let done = parsed.iter().filter(|t| t.done).count();
-        assert_eq!(done, 3);
+        assert_eq!(done, 2);
         let with_due = parsed.iter().filter(|t| t.due.is_some()).count();
-        assert_eq!(with_due, 7);
+        assert_eq!(with_due, 6);
         let with_rec = parsed.iter().filter(|t| t.rec.is_some()).count();
         assert_eq!(with_rec, 1);
         let with_threshold = parsed.iter().filter(|t| t.threshold.is_some()).count();
@@ -1049,16 +1306,16 @@ mod tests {
     fn body_only_drops_tags_and_kv_pairs() {
         // Plain description survives unchanged.
         assert_eq!(body_only("Hello world"), "Hello world");
-        // Priority + creation date prefix are stripped, +project / @context /
-        // due:... are filtered out, words collapse to single spaces.
+        // Priority + creation date prefix are stripped, @context / due:...
+        // are filtered out, and +word remains ordinary description text.
         assert_eq!(
             body_only("(A) 2026-04-28 Call dentist @phone +health due:2026-05-08"),
-            "Call dentist",
+            "Call dentist +health",
         );
         // Completed lines lose `x` + done date + creation date as well.
         assert_eq!(
             body_only("x 2026-05-05 2026-05-01 Submit expense report +work @laptop"),
-            "Submit expense report",
+            "Submit expense report +work",
         );
         // Sigils inside a word (not at the start of a token) are not tags
         // and must be preserved.
